@@ -1040,12 +1040,118 @@ export async function savePrintConfig(config: WcPrintConfig): Promise<void> {
 
 export async function saveAppConfig(config: WcAppConfig): Promise<void> {
   try {
-    await setDoc(doc(db, COLLECTIONS.settings, 'app_config'), {
+    const payload: Record<string, unknown> = {
       ...config,
       updated_at: new Date().toISOString(),
-    });
+    };
+    for (const key of ['school_place_name', 'school_address', 'school_lat', 'school_lng']) {
+      if (payload[key] === undefined) {
+        delete payload[key];
+      }
+    }
+    await setDoc(doc(db, COLLECTIONS.settings, 'app_config'), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.settings}/app_config`);
   }
 }
+
+export function sanitizeStudentForFirestore(st: WcStudent): WcStudent {
+  const str = (val: unknown, maxLen: number, fallback = ''): string => {
+    const raw = typeof val === 'string' ? val : val == null ? fallback : String(val);
+    return raw.length > maxLen ? raw.slice(0, maxLen) : raw;
+  };
+  const reqStr = (val: unknown, maxLen: number, fallback: string): string => {
+    const s = str(val, maxLen).trim();
+    return s.length > 0 ? s : fallback;
+  };
+
+  const jkRaw = str(st.jenis_kelamin, 16).trim().toUpperCase();
+  const jenis_kelamin: 'L' | 'P' = jkRaw.startsWith('P') ? 'P' : 'L';
+
+  const rencanaRaw = str(st.rencana_lulus, 32).trim();
+  const rencana_lulus: 'Kuliah' | 'Bekerja' | 'Gap-year' | '' =
+    rencanaRaw === 'Kuliah' || rencanaRaw === 'Bekerja' || rencanaRaw === 'Gap-year'
+      ? rencanaRaw
+      : '';
+
+  const kehadiran = Array.isArray(st.kehadiran)
+    ? st.kehadiran.slice(0, 20).map((v) => Boolean(v))
+    : [false, false, false, false, false, false, false, false, false];
+
+  const baseBk = createEmptyBkDetail();
+  const rawBk = (st.bk_detail && typeof st.bk_detail === 'object' ? st.bk_detail : {}) as Record<string, unknown>;
+  const bk_detail: BkDetail = { ...baseBk };
+  (Object.keys(baseBk) as (keyof BkDetail)[]).forEach((k) => {
+    bk_detail[k] = str(rawBk[k], 2000, baseBk[k]);
+  });
+
+  const baseInduk = createEmptyPerwalianInduk();
+  const rawInduk = (st.perwalian_induk && typeof st.perwalian_induk === 'object'
+    ? st.perwalian_induk
+    : {}) as Record<string, unknown>;
+  const perwalian_induk: PerwalianIndukData = { ...baseInduk };
+  (Object.keys(baseInduk) as (keyof PerwalianIndukData)[]).forEach((k) => {
+    perwalian_induk[k] = str(rawInduk[k], 1000, baseInduk[k]);
+  });
+
+  const rawPerk = (st.perkembangan && typeof st.perkembangan === 'object'
+    ? st.perkembangan
+    : {}) as Partial<WcStudent['perkembangan']>;
+
+  return {
+    id: reqStr(st.id, 128, `std-${Date.now()}`),
+    nama_lengkap: reqStr(st.nama_lengkap, 160, 'Murid'),
+    nama_panggilan: str(st.nama_panggilan, 120),
+    jenis_kelamin,
+    kelas: reqStr(st.kelas, 64, 'XI'),
+    no_absen: str(st.no_absen, 64),
+    nis: reqStr(st.nis, 64, '000000'),
+    nisn: str(st.nisn, 64),
+    tempat_lahir: str(st.tempat_lahir, 100),
+    tanggal_lahir: str(st.tanggal_lahir, 64),
+    ttl: str(st.ttl, 160),
+    whatsapp: str(st.whatsapp, 120),
+    email: str(st.email, 200),
+    alamat: str(st.alamat, 1000),
+    agama: str(st.agama, 64),
+    hobi: str(st.hobi, 500),
+    status_siswa: str(st.status_siswa, 64),
+    guru_wali_id: str(st.guru_wali_id, 128),
+    guru_wali_nama: str(st.guru_wali_nama, 160),
+    wali_kelas: str(st.wali_kelas, 160),
+    guru_bk: str(st.guru_bk, 160),
+    nama_ayah: str(st.nama_ayah, 160),
+    pekerjaan_ayah: str(st.pekerjaan_ayah, 160),
+    nama_ibu: str(st.nama_ibu, 160),
+    pekerjaan_ibu: str(st.pekerjaan_ibu, 160),
+    alamat_ortu: str(st.alamat_ortu, 1000),
+    kontak_ortu: str(st.kontak_ortu, 128),
+    deskripsi_diri: str(st.deskripsi_diri, 2000),
+    rencana_lulus,
+    prodi_pilihan: str(st.prodi_pilihan, 400),
+    langkah_pencapaian: str(st.langkah_pencapaian, 3000),
+    catatan_khusus: str(st.catatan_khusus, 2000),
+    foto_url: str(st.foto_url, 600000),
+    kehadiran,
+    perkembangan: {
+      akademik: str(rawPerk.akademik, 3000),
+      karakter: str(rawPerk.karakter, 3000),
+      sosial_emosional: str(rawPerk.sosial_emosional, 3000),
+      kedisiplinan: str(rawPerk.kedisiplinan, 3000),
+      potensi_minat: str(rawPerk.potensi_minat, 3000),
+      periode: rawPerk.periode || '3 Bulan',
+      ...(rawPerk.by_periode && typeof rawPerk.by_periode === 'object'
+        ? { by_periode: rawPerk.by_periode }
+        : {}),
+      updated_at: str(rawPerk.updated_at, 64, new Date().toISOString()),
+    },
+    bk_detail,
+    perwalian_induk,
+    data_locked: Boolean(st.data_locked),
+    data_locked_at: str(st.data_locked_at, 64),
+    data_locked_by: str(st.data_locked_by, 160),
+    updated_at: str(st.updated_at, 64, new Date().toISOString()),
+  };
+}
+
 

@@ -47,21 +47,21 @@ service cloud.firestore {
         ])
         && isOptStr(data, 'id', 128)
         && isStr(data.nama_lengkap, 1, 160)
-        && isOptStr(data, 'nama_panggilan', 80)
+        && isOptStr(data, 'nama_panggilan', 120)
         && (!('jenis_kelamin' in data) || data.jenis_kelamin in ['L', 'P'])
         && isStr(data.kelas, 1, 64)
-        && isOptStr(data, 'no_absen', 32)
+        && isOptStr(data, 'no_absen', 64)
         && isStr(data.nis, 1, 64)
         && isOptStr(data, 'nisn', 64)
         && isOptStr(data, 'tempat_lahir', 100)
         && isOptStr(data, 'tanggal_lahir', 64)
         && isOptStr(data, 'ttl', 160)
-        && isOptStr(data, 'whatsapp', 40)
-        && isOptStr(data, 'email', 120)
-        && isOptStr(data, 'alamat', 400)
-        && isOptStr(data, 'agama', 40)
-        && isOptStr(data, 'hobi', 200)
-        && isOptStr(data, 'status_siswa', 40)
+        && isOptStr(data, 'whatsapp', 120)
+        && isOptStr(data, 'email', 200)
+        && isOptStr(data, 'alamat', 1000)
+        && isOptStr(data, 'agama', 64)
+        && isOptStr(data, 'hobi', 500)
+        && isOptStr(data, 'status_siswa', 64)
         && isOptStr(data, 'guru_wali_id', 128)
         && isOptStr(data, 'guru_wali_nama', 160)
         && isOptStr(data, 'wali_kelas', 160)
@@ -70,11 +70,11 @@ service cloud.firestore {
         && isOptStr(data, 'pekerjaan_ayah', 160)
         && isOptStr(data, 'nama_ibu', 160)
         && isOptStr(data, 'pekerjaan_ibu', 160)
-        && isOptStr(data, 'alamat_ortu', 400)
-        && isOptStr(data, 'kontak_ortu', 64)
+        && isOptStr(data, 'alamat_ortu', 1000)
+        && isOptStr(data, 'kontak_ortu', 128)
         && isOptStr(data, 'deskripsi_diri', 2000)
         && (!('rencana_lulus' in data) || data.rencana_lulus in ['Kuliah', 'Bekerja', 'Gap-year', ''])
-        && isOptStr(data, 'prodi_pilihan', 200)
+        && isOptStr(data, 'prodi_pilihan', 400)
         && isOptStr(data, 'langkah_pencapaian', 3000)
         && isOptStr(data, 'catatan_khusus', 2000)
         && isOptStr(data, 'foto_url', 600000)
@@ -186,6 +186,7 @@ service cloud.firestore {
     function isValidWcAppConfig(data) {
       return data.keys().hasOnly([
           'app_name', 'app_subtitle', 'app_logo', 'school_name',
+          'school_place_name', 'school_address', 'school_lat', 'school_lng',
           'sidebar_sop_title', 'sidebar_sop_desc',
           'allow_registration', 'allowed_register_roles',
           'show_quick_login', 'show_demo_seed',
@@ -196,6 +197,10 @@ service cloud.firestore {
         && isOptStr(data, 'app_subtitle', 300)
         && isOptStr(data, 'app_logo', 600000)
         && isOptStr(data, 'school_name', 200)
+        && isOptStr(data, 'school_place_name', 200)
+        && isOptStr(data, 'school_address', 400)
+        && (!('school_lat' in data) || (data.school_lat is number && data.school_lat >= -90 && data.school_lat <= 90))
+        && (!('school_lng' in data) || (data.school_lng is number && data.school_lng >= -180 && data.school_lng <= 180))
         && isOptStr(data, 'sidebar_sop_title', 120)
         && isOptStr(data, 'sidebar_sop_desc', 400)
         && (!('allow_registration' in data) || data.allow_registration is bool)
@@ -223,7 +228,17 @@ service cloud.firestore {
     match /artifacts/{appId}/public/data/wc_students/{studentId} {
       allow list: if isValidAppId(appId);
       allow get: if isValidAppId(appId) && isValidId(studentId);
-      allow create, update: if isValidAppId(appId) && isValidId(studentId) && isValidWcStudent(request.resource.data);
+      allow create: if isValidAppId(appId) && isValidId(studentId) && isValidWcStudent(request.resource.data);
+      allow update: if isValidAppId(appId) && isValidId(studentId) && (
+        isValidWcStudent(request.resource.data) ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['data_locked', 'data_locked_at', 'data_locked_by', 'updated_at'])
+          && (!('data_locked' in request.resource.data) || request.resource.data.data_locked is bool)
+          && isOptStr(request.resource.data, 'data_locked_at', 64)
+          && isOptStr(request.resource.data, 'data_locked_by', 160)
+          && isOptStr(request.resource.data, 'updated_at', 64)
+        )
+      );
       allow delete: if isValidAppId(appId) && isValidId(studentId);
     }
 

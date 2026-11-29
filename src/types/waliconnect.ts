@@ -322,6 +322,10 @@ export interface WcAppConfig {
   app_subtitle: string;
   app_logo: string;
   school_name: string;
+  school_place_name?: string;
+  school_address?: string;
+  school_lat?: number;
+  school_lng?: number;
   sidebar_sop_title: string;
   sidebar_sop_desc: string;
   allow_registration: boolean;

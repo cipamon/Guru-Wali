@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   User,
   MapPin,
@@ -12,7 +12,9 @@ import {
   Lock,
 } from 'lucide-react';
 import { createEmptyBkDetail, resolveStudentInduk } from '../lib/firebase';
-import type { PerwalianIndukData, WcStudent, WcUser } from '../types/waliconnect';
+import { formatLatLngText } from '../lib/googleMaps';
+import { StudentHomeRouteMap, type RouteComputedResult } from './MapsLocationPickers';
+import type { PerwalianIndukData, WcAppConfig, WcStudent, WcUser } from '../types/waliconnect';
 
 export type IndukSectionKey = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
 
@@ -23,6 +25,7 @@ interface PerwalianIndukFormProps {
   isStaff?: boolean;
   lockGuruWali?: boolean;
   readOnly?: boolean;
+  appConfig?: WcAppConfig;
 }
 
 const SECTION_TABS: {
@@ -86,72 +89,120 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
   isStaff = true,
   lockGuruWali = false,
   readOnly = false,
+  appConfig,
 }) => {
   const [activeTab, setActiveTab] = useState<IndukSectionKey>('A');
   const [gpsBusy, setGpsBusy] = useState(false);
   const [gpsMsg, setGpsMsg] = useState('');
 
+  const latestStudentRef = useRef(student);
+  latestStudentRef.current = student;
+  const onChangeRef = useRef(onChange);
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
   const induk = resolveStudentInduk(student);
 
-  const updateInduk = (patch: Partial<PerwalianIndukData>, studentPatch?: Partial<WcStudent>) => {
-    const nextInduk: PerwalianIndukData = { ...induk, ...patch };
-    const nextStudent: WcStudent = {
-      ...student,
-      ...(studentPatch || {}),
-      perwalian_induk: nextInduk,
-      bk_detail: {
-        ...createEmptyBkDetail(),
-        ...(student.bk_detail || {}),
-        a1_nama_lengkap: studentPatch?.nama_lengkap ?? student.nama_lengkap,
-        a2_nama_panggilan: studentPatch?.nama_panggilan ?? student.nama_panggilan,
-        a4_agama: studentPatch?.agama ?? student.agama,
-        a7_anak_ke: nextInduk.anak_ke,
-        a8_jumlah_saudara: nextInduk.jumlah_saudara,
-        a10_tinggal_bersama: nextInduk.status_tempat_tinggal,
-        a11_jarak_rumah: nextInduk.jarak_tempuh_km
-          ? `${nextInduk.jarak_tempuh_km} km`
-          : student.bk_detail?.a11_jarak_rumah || '',
-        a12_transportasi: nextInduk.moda_transportasi,
-        a13_nama_ayah: studentPatch?.nama_ayah ?? student.nama_ayah,
-        a14_pendidikan_pekerjaan_ayah: [
-          nextInduk.pendidikan_ayah,
-          studentPatch?.pekerjaan_ayah ?? student.pekerjaan_ayah,
-        ]
-          .filter(Boolean)
-          .join(' / '),
-        a15_nama_ibu: studentPatch?.nama_ibu ?? student.nama_ibu,
-        a16_pendidikan_pekerjaan_ibu: [
-          nextInduk.pendidikan_ibu,
-          studentPatch?.pekerjaan_ibu ?? student.pekerjaan_ibu,
-        ]
-          .filter(Boolean)
-          .join(' / '),
-        a17_penghasilan_keluarga: nextInduk.penghasilan_ayah,
-        a18_wali_kontak_darurat: [nextInduk.kontak_darurat_nama, nextInduk.kontak_darurat_hp]
-          .filter(Boolean)
-          .join(' - '),
-        b_golongan_darah: nextInduk.golongan_darah,
-        b_tinggi_berat:
-          nextInduk.tinggi_badan_cm || nextInduk.berat_badan_kg
-            ? `${nextInduk.tinggi_badan_cm || '-'} cm / ${nextInduk.berat_badan_kg || '-'} kg`
-            : student.bk_detail?.b_tinggi_berat || '',
-        b_riwayat_penyakit: nextInduk.riwayat_penyakit,
-        b_alergi_pantangan: nextInduk.riwayat_alergi,
-        b_kondisi_penglihatan_pendengaran: nextInduk.kebutuhan_alat_bantu,
-        b_kondisi_psikis: nextInduk.kondisi_psikologis,
-        c_mapel_disukai: nextInduk.mapel_disukai,
-        c_mapel_sulit: nextInduk.mapel_sulit,
-        c_prestasi_akademik: nextInduk.prestasi,
-        c_fasilitas_belajar: nextInduk.kepemilikan_gawai_internet,
-        d_organisasi_ekskul: nextInduk.ekskul_organisasi,
-        d_masalah_pribadi_sosial: nextInduk.kerentanan_sosial,
-        e_cita_cita: nextInduk.cita_cita,
-        e_rencana_setelah_lulus: studentPatch?.rencana_lulus ?? student.rencana_lulus,
-        e_pilihan_studi_kerja: studentPatch?.prodi_pilihan ?? student.prodi_pilihan,
-      },
-    };
-    onChange(nextStudent);
-  };
+  const updateInduk = useCallback(
+    (patch: Partial<PerwalianIndukData>, studentPatch?: Partial<WcStudent>) => {
+      const currStudent = latestStudentRef.current;
+      const currInduk = resolveStudentInduk(currStudent);
+      const nextInduk: PerwalianIndukData = { ...currInduk, ...patch };
+      const nextStudent: WcStudent = {
+        ...currStudent,
+        ...(studentPatch || {}),
+        perwalian_induk: nextInduk,
+        bk_detail: {
+          ...createEmptyBkDetail(),
+          ...(currStudent.bk_detail || {}),
+          a1_nama_lengkap: studentPatch?.nama_lengkap ?? currStudent.nama_lengkap,
+          a2_nama_panggilan: studentPatch?.nama_panggilan ?? currStudent.nama_panggilan,
+          a4_agama: studentPatch?.agama ?? currStudent.agama,
+          a7_anak_ke: nextInduk.anak_ke,
+          a8_jumlah_saudara: nextInduk.jumlah_saudara,
+          a10_tinggal_bersama: nextInduk.status_tempat_tinggal,
+          a11_jarak_rumah: nextInduk.jarak_tempuh_km
+            ? `${nextInduk.jarak_tempuh_km} km`
+            : currStudent.bk_detail?.a11_jarak_rumah || '',
+          a12_transportasi: nextInduk.moda_transportasi,
+          a13_nama_ayah: studentPatch?.nama_ayah ?? currStudent.nama_ayah,
+          a14_pendidikan_pekerjaan_ayah: [
+            nextInduk.pendidikan_ayah,
+            studentPatch?.pekerjaan_ayah ?? currStudent.pekerjaan_ayah,
+          ]
+            .filter(Boolean)
+            .join(' / '),
+          a15_nama_ibu: studentPatch?.nama_ibu ?? currStudent.nama_ibu,
+          a16_pendidikan_pekerjaan_ibu: [
+            nextInduk.pendidikan_ibu,
+            studentPatch?.pekerjaan_ibu ?? currStudent.pekerjaan_ibu,
+          ]
+            .filter(Boolean)
+            .join(' / '),
+          a17_penghasilan_keluarga: nextInduk.penghasilan_ayah,
+          a18_wali_kontak_darurat: [nextInduk.kontak_darurat_nama, nextInduk.kontak_darurat_hp]
+            .filter(Boolean)
+            .join(' - '),
+          b_golongan_darah: nextInduk.golongan_darah,
+          b_tinggi_berat:
+            nextInduk.tinggi_badan_cm || nextInduk.berat_badan_kg
+              ? `${nextInduk.tinggi_badan_cm || '-'} cm / ${nextInduk.berat_badan_kg || '-'} kg`
+              : currStudent.bk_detail?.b_tinggi_berat || '',
+          b_riwayat_penyakit: nextInduk.riwayat_penyakit,
+          b_alergi_pantangan: nextInduk.riwayat_alergi,
+          b_kondisi_penglihatan_pendengaran: nextInduk.kebutuhan_alat_bantu,
+          b_kondisi_psikis: nextInduk.kondisi_psikologis,
+          c_mapel_disukai: nextInduk.mapel_disukai,
+          c_mapel_sulit: nextInduk.mapel_sulit,
+          c_prestasi_akademik: nextInduk.prestasi,
+          c_fasilitas_belajar: nextInduk.kepemilikan_gawai_internet,
+          d_organisasi_ekskul: nextInduk.ekskul_organisasi,
+          d_masalah_pribadi_sosial: nextInduk.kerentanan_sosial,
+          e_cita_cita: nextInduk.cita_cita,
+          e_rencana_setelah_lulus: studentPatch?.rencana_lulus ?? currStudent.rencana_lulus,
+          e_pilihan_studi_kerja: studentPatch?.prodi_pilihan ?? currStudent.prodi_pilihan,
+        },
+      };
+      latestStudentRef.current = nextStudent;
+      onChangeRef.current(nextStudent);
+    },
+    []
+  );
+
+  const handleSelectHomePoint = useCallback(
+    (point: { lat: number; lng: number }, mapsUrl: string) => {
+      const coord = formatLatLngText(point);
+      updateInduk({
+        koordinat_rumah: coord,
+        link_google_maps: mapsUrl,
+      });
+      setGpsMsg(`Titik rumah dipilih pada peta (${coord}). Menghitung jarak ke sekolah...`);
+    },
+    [updateInduk]
+  );
+
+  const handleRouteComputed = useCallback(
+    (result: RouteComputedResult) => {
+      const curr = resolveStudentInduk(latestStudentRef.current);
+      const nextPatch: Partial<PerwalianIndukData> = {};
+      if (curr.jarak_tempuh_km !== result.distanceKm) {
+        nextPatch.jarak_tempuh_km = result.distanceKm;
+      }
+      if (result.hasSelectedModa && curr.waktu_tempuh_menit !== result.durationMinutes) {
+        nextPatch.waktu_tempuh_menit = result.durationMinutes;
+      }
+      if (Object.keys(nextPatch).length > 0) {
+        updateInduk(nextPatch);
+      }
+      setGpsMsg(
+        result.hasSelectedModa
+          ? `Rute nyata dihitung: ${result.distanceKm} km · ${result.durationMinutes} menit (${result.modeLabel}).`
+          : `Jarak nyata dari sekolah: ${result.distanceKm} km. Pilih Moda Transportasi Utama untuk menghitung waktu tempuh.`
+      );
+    },
+    [updateInduk]
+  );
 
   const handleCaptureGps = () => {
     setGpsMsg('');
@@ -629,7 +680,18 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
               </p>
             )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            <StudentHomeRouteMap
+              appConfig={appConfig}
+              koordinatRumah={induk.koordinat_rumah}
+              modaTransportasi={induk.moda_transportasi}
+              readOnly={readOnly}
+              onSelectHomePoint={handleSelectHomePoint}
+              onRouteComputed={handleRouteComputed}
+              onCaptureGps={handleCaptureGps}
+              gpsBusy={gpsBusy}
+            />
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 pt-1">
               <div>
                 <label className="block text-xs font-semibold mb-1">
                   9. Titik Koordinat Rumah (Latitude, Longitude)
@@ -647,7 +709,7 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                         : induk.link_google_maps,
                     });
                   }}
-                  placeholder="-6.175392, 106.871234"
+                  placeholder="Latitude, Longitude (pilih dari peta / GPS)"
                   className={`${inputCls} font-mono-tabular`}
                 />
               </div>
@@ -671,8 +733,8 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                   type="text"
                   value={induk.jarak_tempuh_km}
                   onChange={(e) => updateInduk({ jarak_tempuh_km: e.target.value })}
-                  placeholder="Contoh: 4.5"
-                  className={inputCls}
+                  placeholder="Otomatis terhitung dari peta"
+                  className={`${inputCls} font-mono-tabular`}
                 />
               </div>
               <div>
@@ -683,8 +745,8 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                   type="text"
                   value={induk.waktu_tempuh_menit}
                   onChange={(e) => updateInduk({ waktu_tempuh_menit: e.target.value })}
-                  placeholder="Contoh: 20"
-                  className={inputCls}
+                  placeholder="Otomatis setelah pilih moda transportasi"
+                  className={`${inputCls} font-mono-tabular`}
                 />
               </div>
               <div>
@@ -693,8 +755,18 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                 </label>
                 <select
                   value={induk.moda_transportasi || ''}
-                  onChange={(e) => updateInduk({ moda_transportasi: e.target.value })}
-                  className={inputCls}
+                  onChange={(e) => {
+                    const nextModa = e.target.value;
+                    updateInduk({
+                      moda_transportasi: nextModa,
+                      ...(nextModa === '' ? { waktu_tempuh_menit: '' } : {}),
+                    });
+                  }}
+                  className={`${inputCls} ${
+                    induk.koordinat_rumah && !induk.moda_transportasi
+                      ? 'ring-2 ring-amber-400 border-amber-400'
+                      : ''
+                  }`}
                 >
                   <option value="">-- Pilih Moda Transportasi --</option>
                   <option value="Jalan kaki">Jalan kaki</option>
@@ -704,6 +776,16 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                   <option value="Sepeda motor pribadi">Sepeda motor pribadi</option>
                   <option value="Lainnya">Lainnya</option>
                 </select>
+                {induk.koordinat_rumah && !induk.moda_transportasi && (
+                  <p className="text-[10px] font-semibold text-amber-700 dark:text-amber-300 mt-1">
+                    Pilih moda transportasi untuk menghitung waktu tempuh secara nyata.
+                  </p>
+                )}
+                {!induk.koordinat_rumah && induk.moda_transportasi && (
+                  <p className="text-[10px] font-semibold text-blue-700 dark:text-blue-300 mt-1">
+                    Pilih titik rumah pada peta di atas agar jarak &amp; waktu tempuh otomatis terhitung.
+                  </p>
+                )}
               </div>
             </div>
           </div>

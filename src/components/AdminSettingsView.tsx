@@ -14,7 +14,9 @@ import {
   Loader2,
   Sparkles,
   Image as ImageIcon,
+  MapPin,
 } from 'lucide-react';
+import { AdminSchoolMapPicker } from './MapsLocationPickers';
 import {
   DEFAULT_APP_CONFIG,
   DEFAULT_LOGO_URL,
@@ -379,6 +381,40 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 />
               </div>
             </div>
+          </section>
+
+          {/* 1b. Titik Lokasi Sekolah (Acuan Zonasi & Jarak Rumah Siswa) */}
+          <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 space-y-4">
+            <div className="flex items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2">
+                <MapPin className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Titik Lokasi Sekolah (Acuan Zonasi &amp; Waktu Tempuh Siswa)
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Secara bawaan mengacu ke SMA Negeri 1 Kudus. Admin dapat mencari lokasi, mengklik peta, atau menggeser pin sekolah.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <AdminSchoolMapPicker
+              schoolNameQuery={draft.school_name}
+              schoolPlaceName={draft.school_place_name}
+              schoolAddress={draft.school_address}
+              schoolLat={draft.school_lat}
+              schoolLng={draft.school_lng}
+              onChangeSchoolLocation={(next) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  school_place_name: next.school_place_name,
+                  school_address: next.school_address,
+                  school_lat: next.school_lat,
+                  school_lng: next.school_lng,
+                }))
+              }
+            />
           </section>
 
           {/* 2. Pengaturan Halaman Login & Pendaftaran */}

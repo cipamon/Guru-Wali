@@ -27,6 +27,7 @@ import {
   handleFirestoreError,
   OperationType,
   resolveStudentInduk,
+  sanitizeStudentForFirestore,
 } from '../lib/firebase';
 import {
   calcAttendancePct,
@@ -46,7 +47,7 @@ import { SmartPhoto } from './SmartPhoto';
 import { StudentInfoModal } from './StudentInfoModal';
 import { PerwalianIndukForm } from './PerwalianIndukForm';
 import { DataActionsBar } from './DataActionsBar';
-import type { BkDetail, UserRole, WcStudent, WcUser } from '../types/waliconnect';
+import type { BkDetail, UserRole, WcAppConfig, WcStudent, WcUser } from '../types/waliconnect';
 
 interface StudentsViewProps {
   students: WcStudent[];
@@ -56,6 +57,7 @@ interface StudentsViewProps {
   users?: WcUser[];
   searchQuery: string;
   initialSelectedId?: string;
+  appConfig?: WcAppConfig;
 }
 
 export const StudentsView: React.FC<StudentsViewProps> = ({
@@ -66,6 +68,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   users = [],
   searchQuery,
   initialSelectedId,
+  appConfig,
 }) => {
   const isStaff = role === 'Guru Wali' || role === 'Admin';
   const isSiswa = role === 'Siswa';
@@ -254,7 +257,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         normalizeExternalImageUrl(editingStudent.foto_url) || editingStudent.foto_url.trim();
       const ind = resolveStudentInduk(editingStudent);
       const nextLocked = isStaff ? Boolean(editingStudent.data_locked) : true;
-      const payload: WcStudent = {
+      const payload: WcStudent = sanitizeStudentForFirestore({
         ...editingStudent,
         foto_url: normalizedFoto,
         ttl: composedTtl,
@@ -263,7 +266,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         data_locked_at: nextLocked ? editingStudent.data_locked_at || now : '',
         data_locked_by: nextLocked ? editingStudent.data_locked_by || actorLabel : '',
         updated_at: now,
-      };
+      });
       await setDoc(doc(db, COLLECTIONS.students, payload.id), payload);
       setSelectedId(payload.id);
       setModalOpen(false);
@@ -326,20 +329,16 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     const now = new Date().toISOString();
     setTransferError('');
     try {
-      await updateDoc(doc(db, COLLECTIONS.students, st.id), {
+      const sanitizedPayload = sanitizeStudentForFirestore({
+        ...st,
         data_locked: nextLocked,
         data_locked_at: nextLocked ? now : '',
         data_locked_by: nextLocked ? actorLabel : '',
         updated_at: now,
       });
+      await setDoc(doc(db, COLLECTIONS.students, st.id), sanitizedPayload);
       if (infoStudent && infoStudent.id === st.id) {
-        setInfoStudent({
-          ...infoStudent,
-          data_locked: nextLocked,
-          data_locked_at: nextLocked ? now : '',
-          data_locked_by: nextLocked ? actorLabel : '',
-          updated_at: now,
-        });
+        setInfoStudent(sanitizedPayload);
       }
       const msg = nextLocked
         ? `Data murid "${st.nama_lengkap}" dikunci.`
@@ -361,12 +360,16 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     try {
       await Promise.all(
         targets.map((s) =>
-          updateDoc(doc(db, COLLECTIONS.students, s.id), {
-            data_locked: locked,
-            data_locked_at: locked ? now : '',
-            data_locked_by: locked ? actorLabel : '',
-            updated_at: now,
-          })
+          setDoc(
+            doc(db, COLLECTIONS.students, s.id),
+            sanitizeStudentForFirestore({
+              ...s,
+              data_locked: locked,
+              data_locked_at: locked ? now : '',
+              data_locked_by: locked ? actorLabel : '',
+              updated_at: now,
+            })
+          )
         )
       );
       setTransferNotice(
@@ -385,7 +388,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     try {
       const parsed = await importStudentsFromFile(file);
       await Promise.all(
-        parsed.map((st) => setDoc(doc(db, COLLECTIONS.students, st.id), st))
+        parsed.map((st) =>
+          setDoc(doc(db, COLLECTIONS.students, st.id), sanitizeStudentForFirestore(st))
+        )
       );
       setSelectedId(parsed[0].id);
       setTransferNotice(
@@ -515,7 +520,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         updated_at: now,
       };
 
-      await setDoc(doc(db, COLLECTIONS.students, targetId), payload);
+      await setDoc(doc(db, COLLECTIONS.students, targetId), sanitizeStudentForFirestore(payload));
 
       if (currentUser && isSiswa && (currentUser.linked_student_id !== targetId || currentUser.nama !== payload.nama_lengkap)) {
         await updateDoc(doc(db, COLLECTIONS.users, currentUser.id), {
@@ -795,6 +800,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             guruWaliUsers={guruWaliUsers}
             isStaff={false}
             lockGuruWali={false}
+            appConfig={appConfig}
           />
 
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1360,6 +1366,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 isStaff={isStaff}
                 lockGuruWali={Boolean(selectedStudent.guru_wali_id)}
                 readOnly={isReadOnlyForUser}
+                appConfig={appConfig}
               />
 
               <div className="flex justify-end">
@@ -1774,6 +1781,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 guruWaliUsers={guruWaliUsers}
                 isStaff={isStaff}
                 lockGuruWali={false}
+                appConfig={appConfig}
               />
 
               {/* Post-graduation */}

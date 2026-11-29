@@ -17,7 +17,10 @@ import {
   X,
   ShieldCheck,
   SlidersHorizontal,
+  AlertTriangle,
 } from 'lucide-react';
+import { APIProvider } from '@vis.gl/react-google-maps';
+import { GOOGLE_MAPS_API_KEY } from './lib/googleMaps';
 import { onSnapshot } from 'firebase/firestore';
 import {
   COLLECTIONS,
@@ -510,6 +513,7 @@ function WaliConnectApp() {
               users={users}
               searchQuery={searchQuery}
               initialSelectedId={focusStudentId}
+              appConfig={appConfig}
             />
           )}
 
@@ -632,9 +636,53 @@ function WaliConnectApp() {
 }
 
 export default function App() {
-  return (
+  const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(false);
+
+  useEffect(() => {
+    const onQuotaExceeded = () => setMapsQuotaExceeded(true);
+    window.addEventListener('gmp-quota-exceeded', onQuotaExceeded);
+    return () => window.removeEventListener('gmp-quota-exceeded', onQuotaExceeded);
+  }, []);
+
+  const appTree = (
     <ErrorBoundary>
+      {mapsQuotaExceeded && (
+        <div
+          role="alert"
+          className="no-print sticky top-0 z-50 w-full bg-amber-50 dark:bg-amber-950 border-b border-amber-300 dark:border-amber-800 px-4 py-2.5 text-xs text-amber-900 dark:text-amber-100 flex items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0" />
+            <span>
+              <strong>Batas Kuota Demo Google Maps Tercapai:</strong> Fitur peta, pencarian alamat, atau rute jalan sementara tidak tersedia karena kuota demo Google Maps Platform telah habis. Anda dapat menambahkan API key Google Cloud Anda sendiri atau mengisi koordinat/jarak secara manual.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setMapsQuotaExceeded(false)}
+            className="px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 text-[11px] font-semibold hover:bg-amber-100 dark:hover:bg-amber-900 cursor-pointer shrink-0"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
       <WaliConnectApp />
     </ErrorBoundary>
+  );
+
+  if (!GOOGLE_MAPS_API_KEY) {
+    return appTree;
+  }
+
+  return (
+    <APIProvider
+      apiKey={GOOGLE_MAPS_API_KEY}
+      version="beta"
+      language="id"
+      region="ID"
+      libraries={['places', 'marker', 'routes']}
+    >
+      {appTree}
+    </APIProvider>
   );
 }

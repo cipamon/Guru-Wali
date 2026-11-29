@@ -48,7 +48,13 @@ import {
   type DummySpanMode,
 } from '../lib/dummyReport';
 import { doc, setDoc } from 'firebase/firestore';
-import { COLLECTIONS, db, DEFAULT_PRINT_CONFIG, savePrintConfig } from '../lib/firebase';
+import {
+  COLLECTIONS,
+  db,
+  DEFAULT_PRINT_CONFIG,
+  sanitizeStudentForFirestore,
+  savePrintConfig,
+} from '../lib/firebase';
 import { calcAttendancePct, compressImageFile } from '../lib/imageUtils';
 import { SmartPhoto } from './SmartPhoto';
 import {
@@ -586,7 +592,9 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
       }));
       if (importedStudents.length > 0) {
         await Promise.all(
-          importedStudents.map((st) => setDoc(doc(db, COLLECTIONS.students, st.id), st))
+          importedStudents.map((st) =>
+            setDoc(doc(db, COLLECTIONS.students, st.id), sanitizeStudentForFirestore(st))
+          )
         );
       }
       setSavedNotice(
