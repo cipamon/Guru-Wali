@@ -11,7 +11,9 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   BkDetail,
+  FontFamilyChoice,
   PerwalianIndukData,
+  UserRole,
   WcAnnouncement,
   WcAppConfig,
   WcLog,
@@ -498,6 +500,13 @@ export async function seedFullEcosystem(): Promise<void> {
               'Hadir 100% pada 3 sesi perwalian pertama serta tertib mengenakan atribut sekolah.',
             potensi_minat:
               'Mulai terlihat minat kuat pada pemrograman Python, otomasi mikrokontroler, dan pemecahan soal logika.',
+            scores: {
+              akademik: 88,
+              karakter: 86,
+              sosial_emosional: 82,
+              kedisiplinan: 90,
+              potensi_minat: 89,
+            },
             updated_at: now,
           },
           '6 Bulan': {
@@ -511,8 +520,22 @@ export async function seedFullEcosystem(): Promise<void> {
               'Kehadiran tatap muka di sekolah 98%, berpakaian rapi sesuai tata tertib, dan hadir tepat waktu di setiap sesi perwalian.',
             potensi_minat:
               'Memiliki bakat menonjol pada bidang komputasi, logika algoritmik, dan rekayasa teknologi tepat guna.',
+            scores: {
+              akademik: 91,
+              karakter: 90,
+              sosial_emosional: 84,
+              kedisiplinan: 94,
+              potensi_minat: 93,
+            },
             updated_at: now,
           },
+        },
+        scores: {
+          akademik: 91,
+          karakter: 90,
+          sosial_emosional: 84,
+          kedisiplinan: 94,
+          potensi_minat: 93,
         },
         updated_at: now,
       },
@@ -681,6 +704,13 @@ export async function seedFullEcosystem(): Promise<void> {
               'Hadir rutin di kelas dan kegiatan ekstrakurikuler, perlu pengingat tenggat ringkasan tugas mandiri.',
             potensi_minat:
               'Menonjol dalam desain poster acara sekolah, fotografi dokumentasi, dan debat Bahasa Inggris.',
+            scores: {
+              akademik: 80,
+              karakter: 86,
+              sosial_emosional: 88,
+              kedisiplinan: 79,
+              potensi_minat: 89,
+            },
             updated_at: now,
           },
           '6 Bulan': {
@@ -694,8 +724,22 @@ export async function seedFullEcosystem(): Promise<void> {
               'Tertib mengikuti tata tertib sekolah, sesekali terlambat mengumpulkan ringkasan bacaan karena padatnya agenda OSIS.',
             potensi_minat:
               'Bakat kuat pada komunikasi visual, desain media sekolah, presentasi publik, dan manajemen acara.',
+            scores: {
+              akademik: 84,
+              karakter: 89,
+              sosial_emosional: 91,
+              kedisiplinan: 83,
+              potensi_minat: 92,
+            },
             updated_at: now,
           },
+        },
+        scores: {
+          akademik: 84,
+          karakter: 89,
+          sosial_emosional: 91,
+          kedisiplinan: 83,
+          potensi_minat: 92,
         },
         updated_at: now,
       },
@@ -989,21 +1033,24 @@ export async function seedFullEcosystem(): Promise<void> {
   const batch = writeBatch(db);
 
   for (const s of demoStudents) {
-    batch.set(doc(db, COLLECTIONS.students, s.id), s);
+    batch.set(doc(db, COLLECTIONS.students, s.id), sanitizeStudentForFirestore(s));
   }
   for (const u of demoUsers) {
-    batch.set(doc(db, COLLECTIONS.users, u.id), u);
+    batch.set(doc(db, COLLECTIONS.users, u.id), sanitizeUserForFirestore(u));
   }
   for (const l of demoLogs) {
-    batch.set(doc(db, COLLECTIONS.logs, l.id), l);
+    batch.set(doc(db, COLLECTIONS.logs, l.id), sanitizeLogForFirestore(l));
   }
   for (const m of demoMessages) {
-    batch.set(doc(db, COLLECTIONS.messages, m.id), m);
+    batch.set(doc(db, COLLECTIONS.messages, m.id), sanitizeMessageForFirestore(m));
   }
   for (const a of demoAnnouncements) {
-    batch.set(doc(db, COLLECTIONS.announcements, a.id), a);
+    batch.set(doc(db, COLLECTIONS.announcements, a.id), sanitizeAnnouncementForFirestore(a));
   }
-  batch.set(doc(db, COLLECTIONS.settings, 'print_config'), DEFAULT_PRINT_CONFIG);
+  batch.set(
+    doc(db, COLLECTIONS.settings, 'print_config'),
+    sanitizePrintConfigForFirestore(DEFAULT_PRINT_CONFIG)
+  );
 
   try {
     await batch.commit();
@@ -1021,18 +1068,311 @@ export const DEFAULT_APP_CONFIG: WcAppConfig = {
   sidebar_sop_desc:
     'Ekuivalensi beban kerja 2 JP / Minggu sesuai regulasi Permendikdasmen No. 11/2025.',
   allow_registration: true,
-  allowed_register_roles: ['Guru Wali', 'Orang Tua', 'Siswa', 'Admin'],
-  show_quick_login: true,
+  allowed_register_roles: ['Orang Tua', 'Siswa'],
+  show_quick_login: false,
   show_demo_seed: true,
   default_theme_mode: 'light',
-  theme_accent: 'blue',
-  login_bg_preset: 'ice_blue',
+  theme_accent: 'violet',
+  login_bg_preset: 'indigo_dusk',
   ui_density: 'comfortable',
 };
 
+function sanitizeSafeId(val: unknown, fallbackPrefix: string): string {
+  const raw = typeof val === 'string' ? val.trim() : '';
+  const cleaned = raw.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 128);
+  return cleaned.length > 0 ? cleaned : `${fallbackPrefix}-${Date.now()}`;
+}
+
+function clampStr(val: unknown, maxLen: number, fallback = ''): string {
+  const raw = typeof val === 'string' ? val : val == null ? fallback : String(val);
+  return raw.length > maxLen ? raw.slice(0, maxLen) : raw;
+}
+
+function clampReqStr(val: unknown, maxLen: number, fallback: string): string {
+  const s = clampStr(val, maxLen).trim();
+  return s.length > 0 ? s : fallback;
+}
+
+export function resolveLinkedStudentForUser(
+  user: Pick<WcUser, 'role' | 'nip' | 'linked_student_id'> | null | undefined,
+  students: WcStudent[]
+): WcStudent | undefined {
+  if (!user) return undefined;
+  if (user.linked_student_id) {
+    const direct = students.find((s) => s.id === user.linked_student_id);
+    if (direct) return direct;
+  }
+  if (user.role === 'Siswa' && user.nip?.trim()) {
+    const nipLower = user.nip.trim().toLowerCase();
+    return students.find((s) => s.nis.trim().toLowerCase() === nipLower);
+  }
+  return undefined;
+}
+
+export function sanitizeUserForFirestore(u: WcUser): WcUser {
+  const validRoles: WcUser['role'][] = ['Guru Wali', 'Orang Tua', 'Siswa', 'Admin'];
+  const role: WcUser['role'] = validRoles.includes(u.role) ? u.role : 'Orang Tua';
+  const linked = clampStr(u.linked_student_id, 128).trim();
+  const jabatan = clampStr(u.jabatan, 160).trim();
+  const foto = clampStr(u.foto_url, 600000).trim();
+  const createdAt = clampStr(u.created_at, 64).trim();
+  return {
+    id: sanitizeSafeId(u.id, 'usr'),
+    nama: clampReqStr(u.nama, 160, 'Pengguna'),
+    nip: clampReqStr(u.nip, 64, `id-${Date.now()}`),
+    role,
+    password: clampReqStr(u.password, 128, '123'),
+    ...(linked ? { linked_student_id: linked } : {}),
+    ...(jabatan ? { jabatan } : {}),
+    ...(foto ? { foto_url: foto } : {}),
+    ...(createdAt ? { created_at: createdAt } : {}),
+  };
+}
+
+export function sanitizeLogForFirestore(l: WcLog): WcLog {
+  const validCategories: WcLog['kategori'][] = [
+    'Akademik',
+    'Karakter',
+    'Sosial-Emosional',
+    'Kedisiplinan',
+    'Karir',
+  ];
+  const validStatuses: WcLog['status_kanban'][] = [
+    'Dalam Proses',
+    'Perlu Tindak Lanjut',
+    'Selesai Tertangani',
+  ];
+  const kategori = validCategories.includes(l.kategori) ? l.kategori : 'Akademik';
+  const status_kanban = validStatuses.includes(l.status_kanban)
+    ? l.status_kanban
+    : 'Dalam Proses';
+  const sesiNum = Number(l.sesi_ke);
+  const sesi_ke = Number.isFinite(sesiNum) && sesiNum >= 1 ? Math.round(sesiNum) : 1;
+  const foto = clampStr(l.foto_url, 600000).trim();
+
+  return {
+    id: sanitizeSafeId(l.id, 'log'),
+    student_id: clampReqStr(l.student_id, 128, 'unknown'),
+    student_name: clampStr(l.student_name, 160, 'Murid'),
+    tanggal: clampReqStr(l.tanggal, 32, new Date().toISOString().slice(0, 10)),
+    sesi_ke,
+    kategori,
+    topik: clampReqStr(l.topik, 300, 'Pertemuan Perwalian'),
+    uraian: clampStr(l.uraian, 4000),
+    tindak_lanjut: clampStr(l.tindak_lanjut, 3000),
+    status_kanban,
+    author_name: clampStr(l.author_name, 160),
+    author_role: clampStr(l.author_role, 64),
+    ...(foto ? { foto_url: foto } : {}),
+    created_at: clampStr(l.created_at, 64, new Date().toISOString()),
+  };
+}
+
+export function sanitizeMessageForFirestore(m: WcMessage): WcMessage {
+  const channel_type: WcMessage['channel_type'] =
+    m.channel_type === 'account' ? 'account' : 'student';
+  const foto = clampStr(m.foto_url, 600000).trim();
+  const text = clampStr(m.text, 3000);
+  const validRoles: UserRole[] = ['Guru Wali', 'Orang Tua', 'Siswa', 'Admin'];
+  const senderRole = validRoles.includes(m.sender_role as UserRole)
+    ? (m.sender_role as UserRole)
+    : clampReqStr(m.sender_role, 64, 'Guru Wali');
+  return {
+    id: sanitizeSafeId(m.id, 'msg'),
+    channel_type,
+    target_id: clampReqStr(m.target_id, 128, 'unknown'),
+    sender_id: clampReqStr(m.sender_id, 128, 'unknown'),
+    sender_name: clampReqStr(m.sender_name, 160, 'Pengguna'),
+    sender_role: senderRole,
+    text,
+    ...(foto ? { foto_url: foto } : {}),
+    created_at: clampReqStr(m.created_at, 64, new Date().toISOString()),
+  };
+}
+
+export function sanitizeAnnouncementForFirestore(a: WcAnnouncement): WcAnnouncement {
+  const foto = clampStr(a.foto_url, 600000).trim();
+  return {
+    id: sanitizeSafeId(a.id, 'ann'),
+    judul: clampReqStr(a.judul, 240, 'Pengumuman Sekolah'),
+    isi: clampReqStr(a.isi, 4000, '-'),
+    tanggal: clampReqStr(a.tanggal, 32, new Date().toISOString().slice(0, 10)),
+    waktu: clampStr(a.waktu, 64),
+    lokasi: clampStr(a.lokasi, 200),
+    kategori: clampStr(a.kategori, 80),
+    author_name: clampStr(a.author_name, 160),
+    ...(foto ? { foto_url: foto } : {}),
+    created_at: clampStr(a.created_at, 64, new Date().toISOString()),
+  };
+}
+
+export function sanitizePrintConfigForFirestore(cfg: WcPrintConfig): WcPrintConfig {
+  const finiteOr = (val: unknown, fallback: number): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  };
+  const clampLogo = (val: unknown, fallback: number) =>
+    Math.min(220, Math.max(24, Math.round(finiteOr(val, fallback))));
+  const validTtdLayout = (val: unknown): WcPrintConfig['ttd_layout'] =>
+    val === 'guru_kepsek' || val === 'stacked' ? val : 'kepsek_guru';
+  const validTtdAlign = (val: unknown): WcPrintConfig['ttd_align'] =>
+    val === 'center' || val === 'right' || val === 'justify' ? val : 'left';
+  const cleanRows = (rows: unknown) =>
+    Array.isArray(rows)
+      ? rows.slice(0, 15).map((r, i) => {
+          const item = (r && typeof r === 'object' ? r : {}) as Record<string, unknown>;
+          return {
+            id: clampReqStr(item.id, 64, `row-${i + 1}`),
+            text: clampStr(item.text, 240),
+            bold: Boolean(item.bold),
+            underline: Boolean(item.underline),
+            ...(item.spacerBefore ? { spacerBefore: true } : {}),
+          };
+        })
+      : [];
+
+  const cleanOrientations: WcPrintConfig['orientations'] = {
+    sampul: cfg.orientations?.sampul === 'landscape' ? 'landscape' : 'portrait',
+    sop: cfg.orientations?.sop === 'landscape' ? 'landscape' : 'portrait',
+    lampiran_a: cfg.orientations?.lampiran_a === 'landscape' ? 'landscape' : 'portrait',
+    lampiran_b: cfg.orientations?.lampiran_b === 'landscape' ? 'landscape' : 'portrait',
+    lampiran_c: cfg.orientations?.lampiran_c === 'landscape' ? 'landscape' : 'portrait',
+    lampiran_d: cfg.orientations?.lampiran_d === 'landscape' ? 'landscape' : 'portrait',
+    lampiran_e: cfg.orientations?.lampiran_e === 'landscape' ? 'landscape' : 'portrait',
+  };
+
+  const validFonts: FontFamilyChoice[] = [
+    'serif',
+    'sans',
+    'times',
+    'tahoma',
+    'verdana',
+    'arial',
+    'calibri',
+    'georgia',
+    'trebuchet',
+  ];
+  const sanitizeFont = (val: unknown, fallback: FontFamilyChoice): FontFamilyChoice =>
+    validFonts.includes(val as FontFamilyChoice) ? (val as FontFamilyChoice) : fallback;
+
+  const result: WcPrintConfig = {
+    tahun_ajaran: clampStr(cfg.tahun_ajaran, 64, DEFAULT_PRINT_CONFIG.tahun_ajaran),
+    tempat_tanggal: clampStr(cfg.tempat_tanggal, 160, DEFAULT_PRINT_CONFIG.tempat_tanggal),
+    kota_cetak: clampStr(cfg.kota_cetak, 100, DEFAULT_PRINT_CONFIG.kota_cetak || ''),
+    tanggal_cetak_mode: cfg.tanggal_cetak_mode === 'manual' ? 'manual' : 'auto',
+    ttd_kanan_mode: cfg.ttd_kanan_mode === 'manual' ? 'manual' : 'auto_user',
+    logo_kiri: clampStr(cfg.logo_kiri, 600000, DEFAULT_LOGO_URL),
+    logo_kanan: clampStr(cfg.logo_kanan, 600000, DEFAULT_LOGO_URL),
+    logo_kiri_size: clampLogo(cfg.logo_kiri_size, 64),
+    logo_kanan_size: clampLogo(cfg.logo_kanan_size, 64),
+    kop_lines: Array.isArray(cfg.kop_lines)
+      ? cfg.kop_lines.slice(0, 10).map((line, i) => ({
+          id: clampReqStr(line.id, 64, `kop-${i + 1}`),
+          text: clampStr(line.text, 300),
+          fontFamily: sanitizeFont(line.fontFamily, 'serif'),
+          fontSize: Math.min(28, Math.max(6, finiteOr(line.fontSize, 11))),
+          bold: Boolean(line.bold),
+          italic: Boolean(line.italic),
+          underline: Boolean(line.underline),
+        }))
+      : DEFAULT_PRINT_CONFIG.kop_lines,
+    ttd_layout: validTtdLayout(cfg.ttd_layout),
+    ttd_offset_x: finiteOr(cfg.ttd_offset_x, 0),
+    ttd_left_offset_x: finiteOr(cfg.ttd_left_offset_x, 0),
+    ttd_right_offset_x: finiteOr(cfg.ttd_right_offset_x, 0),
+    ttd_spacer: Math.max(0, finiteOr(cfg.ttd_spacer, 48)),
+    ttd_align: validTtdAlign(cfg.ttd_align),
+    ttd_left_rows: cleanRows(cfg.ttd_left_rows),
+    ttd_right_rows: cleanRows(cfg.ttd_right_rows),
+    nama_sekolah: clampStr(cfg.nama_sekolah, 200, DEFAULT_PRINT_CONFIG.nama_sekolah),
+    nama_guru_wali: clampStr(cfg.nama_guru_wali, 160),
+    nip_guru_wali: clampStr(cfg.nip_guru_wali, 64),
+    nama_kepsek: clampStr(cfg.nama_kepsek, 160),
+    nip_kepsek: clampStr(cfg.nip_kepsek, 64),
+    orientations: cleanOrientations,
+    doc_font: sanitizeFont(cfg.doc_font, 'times'),
+  };
+
+  if (cfg.ttd_landscape && typeof cfg.ttd_landscape === 'object') {
+    result.ttd_landscape = {
+      ttd_layout: validTtdLayout(cfg.ttd_landscape.ttd_layout),
+      ttd_offset_x: finiteOr(cfg.ttd_landscape.ttd_offset_x, 0),
+      ttd_left_offset_x: finiteOr(cfg.ttd_landscape.ttd_left_offset_x, 0),
+      ttd_right_offset_x: finiteOr(cfg.ttd_landscape.ttd_right_offset_x, 0),
+      ttd_spacer: Math.max(0, finiteOr(cfg.ttd_landscape.ttd_spacer, 44)),
+      ttd_align: validTtdAlign(cfg.ttd_landscape.ttd_align),
+      ttd_left_rows: cleanRows(cfg.ttd_landscape.ttd_left_rows),
+      ttd_right_rows: cleanRows(cfg.ttd_landscape.ttd_right_rows),
+    };
+  }
+
+  return result;
+}
+
+export function sanitizeAppConfigForFirestore(config: WcAppConfig): Record<string, unknown> {
+  const validRoles: WcUser['role'][] = ['Guru Wali', 'Orang Tua', 'Siswa', 'Admin'];
+  const validAccents = ['blue', 'indigo', 'emerald', 'teal', 'violet', 'rose', 'amber', 'slate'];
+  const validBgPresets = ['ice_blue', 'emerald_mint', 'indigo_dusk', 'warm_slate'];
+
+  const allowedRoles = Array.isArray(config.allowed_register_roles)
+    ? Array.from(new Set(config.allowed_register_roles.filter((r) => validRoles.includes(r)))).slice(
+        0,
+        4
+      )
+    : DEFAULT_APP_CONFIG.allowed_register_roles;
+
+  const payload: Record<string, unknown> = {
+    app_name: clampReqStr(config.app_name, 120, DEFAULT_APP_CONFIG.app_name),
+    app_subtitle: clampStr(config.app_subtitle, 300, DEFAULT_APP_CONFIG.app_subtitle),
+    app_logo: clampStr(config.app_logo, 600000, DEFAULT_LOGO_URL),
+    school_name: clampStr(config.school_name, 200, DEFAULT_APP_CONFIG.school_name),
+    sidebar_sop_title: clampStr(config.sidebar_sop_title, 120, DEFAULT_APP_CONFIG.sidebar_sop_title),
+    sidebar_sop_desc: clampStr(config.sidebar_sop_desc, 400, DEFAULT_APP_CONFIG.sidebar_sop_desc),
+    allow_registration: Boolean(config.allow_registration),
+    allowed_register_roles: allowedRoles.length > 0 ? allowedRoles : ['Orang Tua', 'Siswa'],
+    show_quick_login: Boolean(config.show_quick_login),
+    show_demo_seed: Boolean(config.show_demo_seed),
+    default_theme_mode: config.default_theme_mode === 'dark' ? 'dark' : 'light',
+    theme_accent: validAccents.includes(config.theme_accent) ? config.theme_accent : 'blue',
+    login_bg_preset: validBgPresets.includes(config.login_bg_preset)
+      ? config.login_bg_preset
+      : 'ice_blue',
+    ui_density: config.ui_density === 'compact' ? 'compact' : 'comfortable',
+    updated_at: new Date().toISOString(),
+  };
+
+  if (typeof config.school_place_name === 'string' && config.school_place_name.trim()) {
+    payload.school_place_name = clampStr(config.school_place_name.trim(), 200);
+  }
+  if (typeof config.school_address === 'string' && config.school_address.trim()) {
+    payload.school_address = clampStr(config.school_address.trim(), 400);
+  }
+  if (
+    typeof config.school_lat === 'number' &&
+    Number.isFinite(config.school_lat) &&
+    config.school_lat >= -90 &&
+    config.school_lat <= 90
+  ) {
+    payload.school_lat = config.school_lat;
+  }
+  if (
+    typeof config.school_lng === 'number' &&
+    Number.isFinite(config.school_lng) &&
+    config.school_lng >= -180 &&
+    config.school_lng <= 180
+  ) {
+    payload.school_lng = config.school_lng;
+  }
+
+  return payload;
+}
+
 export async function savePrintConfig(config: WcPrintConfig): Promise<void> {
   try {
-    await setDoc(doc(db, COLLECTIONS.settings, 'print_config'), config);
+    await setDoc(
+      doc(db, COLLECTIONS.settings, 'print_config'),
+      sanitizePrintConfigForFirestore(config)
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.settings}/print_config`);
   }
@@ -1040,16 +1380,10 @@ export async function savePrintConfig(config: WcPrintConfig): Promise<void> {
 
 export async function saveAppConfig(config: WcAppConfig): Promise<void> {
   try {
-    const payload: Record<string, unknown> = {
-      ...config,
-      updated_at: new Date().toISOString(),
-    };
-    for (const key of ['school_place_name', 'school_address', 'school_lat', 'school_lng']) {
-      if (payload[key] === undefined) {
-        delete payload[key];
-      }
-    }
-    await setDoc(doc(db, COLLECTIONS.settings, 'app_config'), payload);
+    await setDoc(
+      doc(db, COLLECTIONS.settings, 'app_config'),
+      sanitizeAppConfigForFirestore(config)
+    );
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, `${COLLECTIONS.settings}/app_config`);
   }
@@ -1098,6 +1432,44 @@ export function sanitizeStudentForFirestore(st: WcStudent): WcStudent {
     ? st.perkembangan
     : {}) as Partial<WcStudent['perkembangan']>;
 
+  const sanitizeScoresMap = (raw: unknown): Record<string, number> | undefined => {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const obj = raw as Record<string, unknown>;
+    const clean: Record<string, number> = {};
+    let count = 0;
+    for (const k of ['akademik', 'karakter', 'sosial_emosional', 'kedisiplinan', 'potensi_minat']) {
+      const n = typeof obj[k] === 'number' ? obj[k] : Number(obj[k]);
+      if (obj[k] !== '' && obj[k] !== null && obj[k] !== undefined && Number.isFinite(n)) {
+        clean[k] = Math.max(0, Math.min(100, Math.round(n)));
+        count += 1;
+      }
+    }
+    return count > 0 ? clean : undefined;
+  };
+
+  const sanitizedTopScores = sanitizeScoresMap(rawPerk.scores);
+  const sanitizedByPeriode =
+    rawPerk.by_periode && typeof rawPerk.by_periode === 'object'
+      ? Object.fromEntries(
+          Object.entries(rawPerk.by_periode).map(([pKey, pVal]) => {
+            const snap = (pVal && typeof pVal === 'object' ? pVal : {}) as Record<string, unknown>;
+            const snapScores = sanitizeScoresMap(snap.scores);
+            return [
+              pKey,
+              {
+                akademik: str(snap.akademik, 3000),
+                karakter: str(snap.karakter, 3000),
+                sosial_emosional: str(snap.sosial_emosional, 3000),
+                kedisiplinan: str(snap.kedisiplinan, 3000),
+                potensi_minat: str(snap.potensi_minat, 3000),
+                ...(snapScores ? { scores: snapScores } : {}),
+                ...(snap.updated_at ? { updated_at: str(snap.updated_at, 64) } : {}),
+              },
+            ];
+          })
+        )
+      : undefined;
+
   return {
     id: reqStr(st.id, 128, `std-${Date.now()}`),
     nama_lengkap: reqStr(st.nama_lengkap, 160, 'Murid'),
@@ -1139,10 +1511,9 @@ export function sanitizeStudentForFirestore(st: WcStudent): WcStudent {
       sosial_emosional: str(rawPerk.sosial_emosional, 3000),
       kedisiplinan: str(rawPerk.kedisiplinan, 3000),
       potensi_minat: str(rawPerk.potensi_minat, 3000),
+      ...(sanitizedTopScores ? { scores: sanitizedTopScores } : {}),
       periode: rawPerk.periode || '3 Bulan',
-      ...(rawPerk.by_periode && typeof rawPerk.by_periode === 'object'
-        ? { by_periode: rawPerk.by_periode }
-        : {}),
+      ...(sanitizedByPeriode ? { by_periode: sanitizedByPeriode } : {}),
       updated_at: str(rawPerk.updated_at, 64, new Date().toISOString()),
     },
     bk_detail,

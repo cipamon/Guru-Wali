@@ -11,8 +11,15 @@ import {
   CheckSquare,
   Square,
 } from 'lucide-react';
-import { deleteDoc, doc, setDoc } from 'firebase/firestore';
-import { COLLECTIONS, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { deleteDoc, doc, setDoc, writeBatch } from 'firebase/firestore';
+import {
+  COLLECTIONS,
+  db,
+  handleFirestoreError,
+  OperationType,
+  resolveLinkedStudentForUser,
+  sanitizeLogForFirestore,
+} from '../lib/firebase';
 import { compressImageFile } from '../lib/imageUtils';
 import {
   downloadRecordsXlsTemplate,
@@ -101,9 +108,13 @@ export const JournalView: React.FC<JournalViewProps> = ({
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
 
+  const linkedStudent = !isStaff ? resolveLinkedStudentForUser(currentUser, students) : undefined;
+
   const visibleLogs = logs.filter((l) => {
-    if (!isStaff && currentUser.linked_student_id && l.student_id !== currentUser.linked_student_id) {
-      return false;
+    if (!isStaff) {
+      if (!linkedStudent || l.student_id !== linkedStudent.id) {
+        return false;
+      }
     }
     if (filterCat !== 'Semua' && l.kategori !== filterCat) return false;
     if (searchQuery.trim()) {
@@ -146,6 +157,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
   const [aiErr, setAiErr] = useState('');
 
   const openNew = () => {
+    if (!isStaff) return;
     const defaultStd =
       students.find((s) => s.id === currentUser.linked_student_id) ?? students[0];
     setEditing({
@@ -169,6 +181,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
   };
 
   const openEdit = (item: WcLog) => {
+    if (!isStaff) return;
     setEditing({ ...item });
     setAiErr('');
     setModalOpen(true);
@@ -209,7 +222,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editing) return;
+    if (!isStaff || !editing) return;
     if (!editing.student_id || !editing.topik.trim()) {
       setAiErr('Pilih murid dan isi topik pertemuan.');
       return;
@@ -218,10 +231,10 @@ export const JournalView: React.FC<JournalViewProps> = ({
     setSaving(true);
     try {
       const std = students.find((s) => s.id === editing.student_id);
-      const payload: WcLog = {
+      const payload = sanitizeLogForFirestore({
         ...editing,
         student_name: std?.nama_lengkap || editing.student_name,
-      };
+      });
       await setDoc(doc(db, COLLECTIONS.logs, payload.id), payload);
       setModalOpen(false);
     } catch (err) {
@@ -232,6 +245,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
   };
 
   const handleDelete = async (id: string) => {
+    if (!isStaff) return;
     try {
       await deleteDoc(doc(db, COLLECTIONS.logs, id));
       setCheckedIds((prev) => prev.filter((item) => item !== id));
@@ -241,14 +255,11 @@ export const JournalView: React.FC<JournalViewProps> = ({
   };
 
   const handleBulkDelete = async () => {
+    if (!isStaff) return;
     setActionError('');
     setNotice('');
     try {
-      const deletable = visibleLogs.filter(
-        (l) =>
-          activeChecked.includes(l.id) &&
-          (isStaff || l.author_name === currentUser.nama)
-      );
+      const deletable = visibleLogs.filter((l) => activeChecked.includes(l.id));
       await Promise.all(
         deletable.map((l) => deleteDoc(doc(db, COLLECTIONS.logs, l.id)))
       );
@@ -307,6 +318,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
   };
 
   const handleImportFile = async (file: File) => {
+    if (!isStaff) return;
     setActionError('');
     setNotice('');
     try {
@@ -321,34 +333,41 @@ export const JournalView: React.FC<JournalViewProps> = ({
           students.find(
             (s) => s.nama_lengkap.toLowerCase() === namaMurid.toLowerCase()
           ) ??
-          students.find((s) => s.id === currentUser.linked_student_id) ??
+          linkedStudent ??
           students[0];
+        if (!matchedStudent?.id) return;
         const sesiVal = Number(pickRowValue(row, 'Sesi', 'Sesi Ke')) || idx + 1;
-        imported.push({
-          id: `log-imp-${baseTs}-${idx}`,
-          student_id: matchedStudent?.id || '',
-          student_name: matchedStudent?.nama_lengkap || namaMurid || 'Murid',
-          tanggal: pickRowValue(row, 'Tanggal') || new Date().toISOString().slice(0, 10),
-          sesi_ke: sesiVal,
-          kategori: normalizeKategori(pickRowValue(row, 'Kategori')),
-          topik,
-          uraian: pickRowValue(row, 'Uraian', 'Catatan'),
-          tindak_lanjut: pickRowValue(row, 'Tindak Lanjut', 'Rencana Tindak Lanjut'),
-          status_kanban: normalizeStatus(pickRowValue(row, 'Status Kanban', 'Status')),
-          author_name: currentUser.nama,
-          author_role: currentUser.role,
-          foto_url: '',
-          created_at: new Date().toISOString(),
-        });
+        imported.push(
+          sanitizeLogForFirestore({
+            id: `log-imp-${baseTs}-${idx}`,
+            student_id: matchedStudent.id,
+            student_name: matchedStudent.nama_lengkap || namaMurid || 'Murid',
+            tanggal: pickRowValue(row, 'Tanggal') || new Date().toISOString().slice(0, 10),
+            sesi_ke: sesiVal,
+            kategori: normalizeKategori(pickRowValue(row, 'Kategori')),
+            topik,
+            uraian: pickRowValue(row, 'Uraian', 'Catatan'),
+            tindak_lanjut: pickRowValue(row, 'Tindak Lanjut', 'Rencana Tindak Lanjut'),
+            status_kanban: normalizeStatus(pickRowValue(row, 'Status Kanban', 'Status')),
+            author_name: currentUser.nama,
+            author_role: currentUser.role,
+            foto_url: '',
+            created_at: new Date().toISOString(),
+          })
+        );
       });
 
       if (imported.length === 0) {
-        throw new Error('Tidak ada baris jurnal valid dengan kolom Topik yang terisi.');
+        throw new Error(
+          students.length === 0
+            ? 'Belum ada data murid di database untuk ditautkan ke catatan jurnal.'
+            : 'Tidak ada baris jurnal valid dengan kolom Topik yang terisi.'
+        );
       }
 
-      await Promise.all(
-        imported.map((item) => setDoc(doc(db, COLLECTIONS.logs, item.id), item))
-      );
+      const batch = writeBatch(db);
+      imported.forEach((item) => batch.set(doc(db, COLLECTIONS.logs, item.id), item));
+      await batch.commit();
       setNotice(`Berhasil mengimpor ${imported.length} catatan jurnal ke database.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal mengimpor file jurnal.');
@@ -388,14 +407,16 @@ export const JournalView: React.FC<JournalViewProps> = ({
             ))}
           </div>
 
-          <button
-            type="button"
-            onClick={openNew}
-            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
-          >
-            <Plus className="w-4 h-4" />
-            <span>Catat Pertemuan Jurnal</span>
-          </button>
+          {isStaff && (
+            <button
+              type="button"
+              onClick={openNew}
+              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold cursor-pointer whitespace-nowrap"
+            >
+              <Plus className="w-4 h-4" />
+              <span>Catat Pertemuan Jurnal</span>
+            </button>
+          )}
         </div>
 
         <DataActionsBar
@@ -403,8 +424,9 @@ export const JournalView: React.FC<JournalViewProps> = ({
           selectedCount={activeChecked.length}
           allSelected={allSelected}
           onToggleSelectAll={toggleSelectAll}
-          canManage={true}
+          canManage={isStaff}
           onEditSelected={() => {
+            if (!isStaff) return;
             const first = visibleLogs.find((l) => l.id === activeChecked[0]);
             if (first) openEdit(first);
           }}
@@ -470,7 +492,9 @@ export const JournalView: React.FC<JournalViewProps> = ({
             Belum Ada Catatan Jurnal Perwalian
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Klik tombol "Catat Pertemuan Jurnal" untuk mencatat sesi bimbingan baru beserta foto dokumentasi.
+            {isStaff
+              ? 'Klik tombol "Catat Pertemuan Jurnal" untuk mencatat sesi bimbingan baru beserta foto dokumentasi.'
+              : 'Belum ada riwayat bimbingan perwalian yang tercatat oleh Guru Wali Anda.'}
           </p>
         </div>
       ) : (
@@ -517,7 +541,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      {(isStaff || logItem.author_name === currentUser.nama) && (
+                      {isStaff && (
                         <>
                           <button
                             type="button"

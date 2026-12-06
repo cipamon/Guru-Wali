@@ -12,8 +12,14 @@ import {
   CheckSquare,
   Square,
 } from 'lucide-react';
-import { deleteDoc, doc, setDoc } from 'firebase/firestore';
-import { COLLECTIONS, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { deleteDoc, doc, setDoc, writeBatch } from 'firebase/firestore';
+import {
+  COLLECTIONS,
+  db,
+  handleFirestoreError,
+  OperationType,
+  sanitizeAnnouncementForFirestore,
+} from '../lib/firebase';
 import { compressImageFile } from '../lib/imageUtils';
 import {
   downloadRecordsXlsTemplate,
@@ -126,8 +132,8 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
     if (!judul.trim() || !isi.trim()) return;
     setSaving(true);
     try {
-      const id = editingId || `ann-${Date.now()}`;
-      const payload: WcAnnouncement = {
+      const id = editingId || `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const payload = sanitizeAnnouncementForFirestore({
         id,
         judul: judul.trim(),
         isi: isi.trim(),
@@ -138,7 +144,7 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         author_name: currentUser.nama,
         ...(fotoUrl ? { foto_url: fotoUrl } : {}),
         created_at: editingCreatedAt || new Date().toISOString(),
-      };
+      });
       await setDoc(doc(db, COLLECTIONS.announcements, id), payload);
       setModalOpen(false);
       setNotice(
@@ -227,26 +233,28 @@ export const AnnouncementsView: React.FC<AnnouncementsViewProps> = ({
         const j = pickAnnCell(row, 'Judul', 'Judul Agenda');
         const content = pickAnnCell(row, 'Isi', 'Isi Pengumuman', 'Keterangan');
         if (!j || !content) return;
-        imported.push({
-          id: `ann-imp-${baseTs}-${idx}`,
-          judul: j,
-          isi: content,
-          tanggal: pickAnnCell(row, 'Tanggal') || new Date().toISOString().slice(0, 10),
-          waktu: pickAnnCell(row, 'Waktu') || '08.00 - 10.00 WIB',
-          lokasi: pickAnnCell(row, 'Lokasi') || 'Sekolah',
-          kategori: pickAnnCell(row, 'Kategori') || 'Agenda Perwalian',
-          author_name: currentUser.nama,
-          created_at: new Date().toISOString(),
-        });
+        imported.push(
+          sanitizeAnnouncementForFirestore({
+            id: `ann-imp-${baseTs}-${idx}`,
+            judul: j,
+            isi: content,
+            tanggal: pickAnnCell(row, 'Tanggal') || new Date().toISOString().slice(0, 10),
+            waktu: pickAnnCell(row, 'Waktu') || '08.00 - 10.00 WIB',
+            lokasi: pickAnnCell(row, 'Lokasi') || 'Sekolah',
+            kategori: pickAnnCell(row, 'Kategori') || 'Agenda Perwalian',
+            author_name: currentUser.nama,
+            created_at: new Date().toISOString(),
+          })
+        );
       });
 
       if (imported.length === 0) {
         throw new Error('Tidak ada baris valid dengan kolom Judul & Isi.');
       }
 
-      await Promise.all(
-        imported.map((item) => setDoc(doc(db, COLLECTIONS.announcements, item.id), item))
-      );
+      const batch = writeBatch(db);
+      imported.forEach((item) => batch.set(doc(db, COLLECTIONS.announcements, item.id), item));
+      await batch.commit();
       setNotice(`Berhasil mengimpor ${imported.length} agenda/pengumuman.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal mengimpor file pengumuman.');

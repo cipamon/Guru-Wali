@@ -10,8 +10,14 @@ import {
   Check,
   Sparkles,
 } from 'lucide-react';
-import { doc, updateDoc, writeBatch } from 'firebase/firestore';
-import { COLLECTIONS, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { doc, setDoc, writeBatch } from 'firebase/firestore';
+import {
+  COLLECTIONS,
+  db,
+  handleFirestoreError,
+  OperationType,
+  sanitizeStudentForFirestore,
+} from '../lib/firebase';
 import {
   downloadRecordsXlsTemplate,
   exportRecordsToPdf,
@@ -23,6 +29,7 @@ import {
 import { SmartPhoto } from './SmartPhoto';
 import { StudentInfoModal } from './StudentInfoModal';
 import { DataActionsBar } from './DataActionsBar';
+import { UserAvatar } from './UserAvatar';
 import type { WcStudent, WcUser } from '../types/waliconnect';
 
 interface PerwalianAssignmentPanelProps {
@@ -112,6 +119,13 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
   }, [students, classFilter, assignFilter, searchQuery, selectedGuruId]);
 
   const toggleStudent = (id: string) => {
+    const target = students.find((s) => s.id === id);
+    if (!isAdmin && target?.guru_wali_id && target.guru_wali_id !== selectedGuruId) {
+      setNotice(
+        `Murid "${target.nama_lengkap}" sedang dibimbing oleh ${target.guru_wali_nama || 'Guru Wali lain'}. Hanya Admin yang dapat memindahkan perwalian.`
+      );
+      return;
+    }
     setNotice('');
     setCheckedStudentIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
@@ -121,7 +135,10 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
   const selectAllVisible = () => {
     setNotice('');
     const next = new Set(checkedStudentIds);
-    filteredStudents.forEach((s) => next.add(s.id));
+    filteredStudents.forEach((s) => {
+      if (!isAdmin && s.guru_wali_id && s.guru_wali_id !== selectedGuruId) return;
+      next.add(s.id);
+    });
     setCheckedStudentIds(Array.from(next));
   };
 
@@ -142,22 +159,33 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
       let changedCount = 0;
 
       students.forEach((st) => {
+        const ownedByOtherGuru = Boolean(st.guru_wali_id) && st.guru_wali_id !== selectedGuru.id;
+        if (!isAdmin && ownedByOtherGuru) return;
+
         const shouldBeAssigned = selectedSet.has(st.id);
         const currentlyAssignedToSelected = st.guru_wali_id === selectedGuru.id;
 
         if (shouldBeAssigned && !currentlyAssignedToSelected) {
-          batch.update(doc(db, COLLECTIONS.students, st.id), {
-            guru_wali_id: selectedGuru.id,
-            guru_wali_nama: selectedGuru.nama,
-            updated_at: now,
-          });
+          batch.set(
+            doc(db, COLLECTIONS.students, st.id),
+            sanitizeStudentForFirestore({
+              ...st,
+              guru_wali_id: selectedGuru.id,
+              guru_wali_nama: selectedGuru.nama,
+              updated_at: now,
+            })
+          );
           changedCount += 1;
         } else if (!shouldBeAssigned && currentlyAssignedToSelected) {
-          batch.update(doc(db, COLLECTIONS.students, st.id), {
-            guru_wali_id: '',
-            guru_wali_nama: '',
-            updated_at: now,
-          });
+          batch.set(
+            doc(db, COLLECTIONS.students, st.id),
+            sanitizeStudentForFirestore({
+              ...st,
+              guru_wali_id: '',
+              guru_wali_nama: '',
+              updated_at: now,
+            })
+          );
           changedCount += 1;
         }
       });
@@ -178,15 +206,21 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
   };
 
   const handleInlineAssignGuru = async (studentId: string, guruId: string) => {
+    const targetStudent = students.find((s) => s.id === studentId);
+    if (!targetStudent) return;
     setUpdatingSingleId(studentId);
     setNotice('');
     try {
       const guru = guruList.find((g) => g.id === guruId) ?? users.find((u) => u.id === guruId);
-      await updateDoc(doc(db, COLLECTIONS.students, studentId), {
-        guru_wali_id: guru ? guru.id : '',
-        guru_wali_nama: guru ? guru.nama : '',
-        updated_at: new Date().toISOString(),
-      });
+      await setDoc(
+        doc(db, COLLECTIONS.students, studentId),
+        sanitizeStudentForFirestore({
+          ...targetStudent,
+          guru_wali_id: guru ? guru.id : '',
+          guru_wali_nama: guru ? guru.nama : '',
+          updated_at: new Date().toISOString(),
+        })
+      );
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.students}/${studentId}`);
     } finally {
@@ -268,23 +302,32 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
                           : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 hover:border-blue-300'
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                          {g.nama}
-                        </p>
-                        <span
-                          className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono-tabular shrink-0 ${
-                            active
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
-                          }`}
-                        >
-                          {count} Murid
-                        </span>
+                      <div className="flex items-center gap-2.5">
+                        <UserAvatar
+                          user={g}
+                          sizeClass="w-9 h-9"
+                          textClass="text-[11px]"
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                              {g.nama}
+                            </p>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-bold font-mono-tabular shrink-0 ${
+                                active
+                                  ? 'bg-blue-600 text-white'
+                                  : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              {count} Murid
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                            {g.role} · NIP {g.nip}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                        {g.role} · NIP {g.nip}
-                      </p>
                     </button>
                   );
                 })}
@@ -390,14 +433,19 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
                   st.guru_wali_id && st.guru_wali_id !== selectedGuruId
                     ? st.guru_wali_nama || 'Guru Lain'
                     : '';
+                const lockedByOtherGuru = !isAdmin && Boolean(otherGuru);
                 return (
                   <div
                     key={st.id}
-                    onClick={() => toggleStudent(st.id)}
-                    className={`flex items-center gap-3 p-3 rounded-xl border transition-all cursor-pointer ${
-                      checked
-                        ? 'bg-blue-50/70 dark:bg-blue-950/40 border-blue-500'
-                        : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-blue-300'
+                    onClick={() => {
+                      if (!lockedByOtherGuru) toggleStudent(st.id);
+                    }}
+                    className={`flex items-center gap-3 p-3 rounded-xl border transition-all ${
+                      lockedByOtherGuru
+                        ? 'bg-slate-100/80 dark:bg-slate-800/30 border-slate-200 dark:border-slate-800 opacity-70 cursor-not-allowed'
+                        : checked
+                          ? 'bg-blue-50/70 dark:bg-blue-950/40 border-blue-500 cursor-pointer'
+                          : 'bg-slate-50/70 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 hover:border-blue-300 cursor-pointer'
                     }`}
                   >
                     <span className="shrink-0 text-blue-600">
@@ -439,7 +487,9 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
                       <p className="text-[10px] mt-0.5 truncate">
                         {otherGuru ? (
                           <span className="text-amber-600 dark:text-amber-400 font-semibold">
-                            Saat ini: {otherGuru}
+                            {lockedByOtherGuru
+                              ? `Dibimbing: ${otherGuru} (Hanya Admin dapat pindah)`
+                              : `Saat ini: ${otherGuru}`}
                           </span>
                         ) : st.guru_wali_id === selectedGuruId ? (
                           <span className="text-blue-600 dark:text-blue-400 font-semibold">
@@ -536,13 +586,19 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
     try {
       const batch = writeBatch(db);
       const now = new Date().toISOString();
-      activeChecked.forEach((id) => {
-        batch.update(doc(db, COLLECTIONS.students, id), {
-          guru_wali_id: '',
-          guru_wali_nama: '',
-          updated_at: now,
+      students
+        .filter((s) => activeChecked.includes(s.id))
+        .forEach((st) => {
+          batch.set(
+            doc(db, COLLECTIONS.students, st.id),
+            sanitizeStudentForFirestore({
+              ...st,
+              guru_wali_id: '',
+              guru_wali_nama: '',
+              updated_at: now,
+            })
+          );
         });
-      });
       await batch.commit();
       setNotice(`Penetapan Guru Wali untuk ${activeChecked.length} murid berhasil dikosongkan.`);
       setCheckedIds([]);
@@ -616,11 +672,15 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
         const guru = guruList.find(
           (g) => g.nama.trim().toLowerCase() === guruName.toLowerCase()
         );
-        batch.update(doc(db, COLLECTIONS.students, st.id), {
-          guru_wali_id: guru ? guru.id : '',
-          guru_wali_nama: guru ? guru.nama : guruName,
-          updated_at: now,
-        });
+        batch.set(
+          doc(db, COLLECTIONS.students, st.id),
+          sanitizeStudentForFirestore({
+            ...st,
+            guru_wali_id: guru ? guru.id : '',
+            guru_wali_nama: guru ? guru.nama : guruName,
+            updated_at: now,
+          })
+        );
         updated += 1;
       });
 

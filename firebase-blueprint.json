@@ -12,6 +12,7 @@
         "password": { "type": "string", "minLength": 1, "maxLength": 128 },
         "linked_student_id": { "type": "string", "maxLength": 128 },
         "jabatan": { "type": "string", "maxLength": 160 },
+        "foto_url": { "type": "string", "maxLength": 600000 },
         "created_at": { "type": "string", "maxLength": 64 }
       },
       "required": ["nama", "nip", "role", "password"]

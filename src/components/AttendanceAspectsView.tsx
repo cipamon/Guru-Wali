@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Sparkles,
   Save,
@@ -7,17 +7,28 @@ import {
   CalendarRange,
   CheckSquare,
   Square,
+  Wand2,
 } from 'lucide-react';
-import { doc, updateDoc } from 'firebase/firestore';
-import { COLLECTIONS, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { doc, setDoc, writeBatch } from 'firebase/firestore';
+import {
+  COLLECTIONS,
+  db,
+  handleFirestoreError,
+  OperationType,
+  sanitizeStudentForFirestore,
+} from '../lib/firebase';
 import { calcAttendancePct } from '../lib/imageUtils';
 import {
+  ASPECT_META,
   buildUpdatedPerkembangan,
+  clampAspectScore,
   createEmptySnapshot,
   EVALUASI_PERIODES,
+  extractAndEstimateAspectScores,
   getSnapshotForPeriode,
   hasSnapshotContent,
   normalizeEvaluasiPeriode,
+  sanitizeAspectScores,
 } from '../lib/aspectPeriods';
 import {
   downloadRecordsXlsTemplate,
@@ -27,9 +38,12 @@ import {
   importRecordsFromFile,
   triggerTablePrint,
 } from '../lib/docExportImport';
+import { GrowthTrackingChart } from './GrowthTrackingChart';
 import { StudentInfoModal } from './StudentInfoModal';
 import { DataActionsBar } from './DataActionsBar';
 import type {
+  AspectFieldKey,
+  AspectScoreMap,
   EvaluasiPeriode,
   PerkembanganSnapshot,
   UserRole,
@@ -42,15 +56,16 @@ interface AttendanceAspectsViewProps {
   logs: WcLog[];
   role: UserRole;
   linkedStudentId?: string;
+  currentUserNip?: string;
 }
 
-const ASPECT_FIELDS: { key: keyof Omit<PerkembanganSnapshot, 'updated_at'>; label: string }[] = [
-  { key: 'akademik', label: '1. Aspek Akademik' },
-  { key: 'karakter', label: '2. Aspek Karakter & Akhlak' },
-  { key: 'sosial_emosional', label: '3. Aspek Sosial-Emosional' },
-  { key: 'kedisiplinan', label: '4. Aspek Kedisiplinan' },
-  { key: 'potensi_minat', label: '5. Aspek Potensi & Minat' },
-];
+const ASPECT_FIELDS: { key: AspectFieldKey; label: string; color: string }[] = ASPECT_META.map(
+  (m) => ({
+    key: m.key,
+    label: m.numberedLabel,
+    color: m.color,
+  })
+);
 
 const MATRIX_HEADERS = [
   'NIS',
@@ -97,12 +112,19 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
   logs,
   role,
   linkedStudentId,
+  currentUserNip,
 }) => {
   const canEdit = role === 'Guru Wali' || role === 'Admin';
   const [infoStudent, setInfoStudent] = useState<WcStudent | null>(null);
   const visibleStudents = canEdit
     ? students
-    : students.filter((s) => !linkedStudentId || s.id === linkedStudentId);
+    : students.filter((s) => {
+        if (linkedStudentId) return s.id === linkedStudentId;
+        if (role === 'Siswa' && currentUserNip?.trim()) {
+          return s.nis.trim().toLowerCase() === currentUserNip.trim().toLowerCase();
+        }
+        return false;
+      });
 
   const [selectedId, setSelectedId] = useState<string>(visibleStudents[0]?.id || '');
   const selectedStudent =
@@ -120,6 +142,7 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [matrixNotice, setMatrixNotice] = useState('');
   const [matrixError, setMatrixError] = useState('');
+  const editorRef = useRef<HTMLDivElement | null>(null);
 
   const visibleIds = visibleStudents.map((s) => s.id);
   const activeChecked = checkedIds.filter((id) => visibleIds.includes(id));
@@ -163,10 +186,7 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
     getSnapshotForPeriode(selectedStudent?.perkembangan, activePeriode) ??
     createEmptySnapshot();
 
-  const updateCurrentField = (
-    key: keyof Omit<PerkembanganSnapshot, 'updated_at'>,
-    value: string
-  ) => {
+  const updateCurrentField = (key: AspectFieldKey, value: string) => {
     setPeriodDrafts((prev) => ({
       ...prev,
       [activePeriode]: {
@@ -175,6 +195,74 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
         [key]: value,
       },
     }));
+  };
+
+  const updateCurrentScore = (key: AspectFieldKey, rawValue: string) => {
+    const parsed = clampAspectScore(rawValue);
+    setPeriodDrafts((prev) => {
+      const base =
+        prev[activePeriode] ??
+        getSnapshotForPeriode(selectedStudent?.perkembangan, activePeriode);
+      const nextScores: AspectScoreMap = { ...(base.scores || {}) };
+      if (parsed === undefined) {
+        delete nextScores[key];
+      } else {
+        nextScores[key] = parsed;
+      }
+      const cleaned = sanitizeAspectScores(nextScores);
+      const nextSnap: PerkembanganSnapshot = {
+        akademik: base.akademik,
+        karakter: base.karakter,
+        sosial_emosional: base.sosial_emosional,
+        kedisiplinan: base.kedisiplinan,
+        potensi_minat: base.potensi_minat,
+        ...(cleaned ? { scores: cleaned } : {}),
+        ...(base.updated_at ? { updated_at: base.updated_at } : {}),
+      };
+      return {
+        ...prev,
+        [activePeriode]: nextSnap,
+      };
+    });
+  };
+
+  const handleApplyEstimatedScores = (
+    periode: EvaluasiPeriode,
+    scores: Required<AspectScoreMap>
+  ) => {
+    setActivePeriode(periode);
+    setPeriodDrafts((prev) => {
+      const base =
+        prev[periode] ??
+        getSnapshotForPeriode(selectedStudent?.perkembangan, periode);
+      return {
+        ...prev,
+        [periode]: {
+          ...base,
+          scores,
+        },
+      };
+    });
+    setStatusMsg(
+      `Skor awal periode ${periode} diisi dari catatan & presensi. Sesuaikan angka 0–100 lalu klik Simpan.`
+    );
+    setErrorMsg('');
+  };
+
+  const handleFillScoresForActivePeriod = () => {
+    if (!selectedStudent) return;
+    const est = extractAndEstimateAspectScores(
+      currentDraft,
+      calcAttendancePct(selectedStudent.kehadiran),
+      activePeriode
+    );
+    if (!est.scores) {
+      setErrorMsg(
+        `Isi minimal satu catatan aspek pada periode ${activePeriode} terlebih dahulu sebelum menghitung skor awal.`
+      );
+      return;
+    }
+    handleApplyEstimatedScores(activePeriode, est.scores);
   };
 
   const handleToggleSession = async (student: WcStudent, sessionIndex: number) => {
@@ -186,10 +274,12 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
     current[sessionIndex] = !current[sessionIndex];
 
     try {
-      await updateDoc(doc(db, COLLECTIONS.students, student.id), {
+      const payload = sanitizeStudentForFirestore({
+        ...student,
         kehadiran: current,
         updated_at: new Date().toISOString(),
       });
+      await setDoc(doc(db, COLLECTIONS.students, student.id), payload);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.students}/${student.id}`);
     }
@@ -199,14 +289,21 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
     setMatrixError('');
     setMatrixNotice('');
     try {
-      await Promise.all(
-        activeChecked.map((id) =>
-          updateDoc(doc(db, COLLECTIONS.students, id), {
-            kehadiran: Array(9).fill(false),
-            updated_at: new Date().toISOString(),
-          })
-        )
-      );
+      const now = new Date().toISOString();
+      const batch = writeBatch(db);
+      visibleStudents
+        .filter((s) => activeChecked.includes(s.id))
+        .forEach((st) => {
+          batch.set(
+            doc(db, COLLECTIONS.students, st.id),
+            sanitizeStudentForFirestore({
+              ...st,
+              kehadiran: Array(9).fill(false),
+              updated_at: now,
+            })
+          );
+        });
+      await batch.commit();
       setMatrixNotice(`Presensi P1–P9 untuk ${activeChecked.length} murid berhasil direset.`);
       setCheckedIds((prev) => prev.filter((id) => !activeChecked.includes(id)));
     } catch (err) {
@@ -324,11 +421,15 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
           potensi_minat: potensi,
         });
 
-        await updateDoc(doc(db, COLLECTIONS.students, matched.id), {
-          kehadiran: nextKehadiran,
-          perkembangan: nextPerkembangan,
-          updated_at: new Date().toISOString(),
-        });
+        await setDoc(
+          doc(db, COLLECTIONS.students, matched.id),
+          sanitizeStudentForFirestore({
+            ...matched,
+            kehadiran: nextKehadiran,
+            perkembangan: nextPerkembangan,
+            updated_at: new Date().toISOString(),
+          })
+        );
         updatedCount += 1;
       }
 
@@ -428,10 +529,14 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
         activePeriode,
         currentDraft
       );
-      await updateDoc(doc(db, COLLECTIONS.students, selectedStudent.id), {
-        perkembangan: nextPerkembangan,
-        updated_at: new Date().toISOString(),
-      });
+      await setDoc(
+        doc(db, COLLECTIONS.students, selectedStudent.id),
+        sanitizeStudentForFirestore({
+          ...selectedStudent,
+          perkembangan: nextPerkembangan,
+          updated_at: new Date().toISOString(),
+        })
+      );
       setStatusMsg(
         `Evaluasi 5 Aspek Perkembangan (Lampiran B) periode ${activePeriode} berhasil disimpan.`
       );
@@ -647,9 +752,31 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
         </div>
       </div>
 
+      {/* Visual Growth Tracking Chart (Recharts) */}
+      {selectedStudent && (
+        <GrowthTrackingChart
+          student={selectedStudent}
+          activePeriode={activePeriode}
+          periodDrafts={periodDrafts}
+          canEdit={canEdit}
+          onSelectPeriode={(p) => {
+            setActivePeriode(p);
+            setStatusMsg('');
+            setErrorMsg('');
+          }}
+          onApplyEstimatedScores={handleApplyEstimatedScores}
+          onFocusEditor={() => {
+            editorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          }}
+        />
+      )}
+
       {/* Lampiran B: Evaluasi 5 Aspek Perkembangan */}
       {selectedStudent && (
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5">
+        <div
+          ref={editorRef}
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-slate-100 dark:border-slate-800">
             <div>
               <h2 className="text-base font-bold text-slate-900 dark:text-white">
@@ -686,19 +813,29 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
               )}
 
               {canEdit && (
-                <button
-                  type="button"
-                  onClick={handleAiFillAspects}
-                  disabled={aiBusy}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap"
-                >
-                  {aiBusy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
-                  )}
-                  <span>Isi 5 Aspek AI ({activePeriode})</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleFillScoresForActivePeriod}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold cursor-pointer whitespace-nowrap"
+                  >
+                    <Wand2 className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Hitung Skor Awal</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleAiFillAspects}
+                    disabled={aiBusy}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap"
+                  >
+                    {aiBusy ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    <span>Isi 5 Aspek AI ({activePeriode})</span>
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -756,24 +893,62 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
           )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {ASPECT_FIELDS.map((field) => (
-              <div
-                key={field.key}
-                className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-800"
-              >
-                <label className="block text-xs font-bold text-slate-800 dark:text-slate-100 mb-2">
-                  {field.label}
-                </label>
-                <textarea
-                  rows={3}
-                  disabled={!canEdit}
-                  value={currentDraft[field.key]}
-                  onChange={(e) => updateCurrentField(field.key, e.target.value)}
-                  placeholder={`Tuliskan catatan perkembangan ${field.label.toLowerCase()} untuk periode ${activePeriode}...`}
-                  className="w-full px-3 py-2 rounded-xl text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white disabled:opacity-80"
-                />
-              </div>
-            ))}
+            {ASPECT_FIELDS.map((field) => {
+              const scoreVal = currentDraft.scores?.[field.key];
+              return (
+                <div
+                  key={field.key}
+                  className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/80 dark:border-slate-800 space-y-2.5"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-800 dark:text-slate-100">
+                      <span
+                        className="w-2.5 h-2.5 rounded-xs shrink-0"
+                        style={{ backgroundColor: field.color }}
+                      />
+                      <span>{field.label}</span>
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Skor:
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={100}
+                        disabled={!canEdit}
+                        value={scoreVal ?? ''}
+                        onChange={(e) => updateCurrentScore(field.key, e.target.value)}
+                        placeholder="—"
+                        aria-label={`Skor ${field.label}`}
+                        className="w-16 px-2 py-1 rounded-lg text-xs font-mono-tabular font-bold text-right bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white disabled:opacity-80"
+                      />
+                    </div>
+                  </div>
+
+                  {canEdit && (
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={scoreVal ?? 75}
+                      onChange={(e) => updateCurrentScore(field.key, e.target.value)}
+                      aria-label={`Slider skor ${field.label}`}
+                      className="w-full h-1.5 accent-blue-600 cursor-pointer"
+                    />
+                  )}
+
+                  <textarea
+                    rows={3}
+                    disabled={!canEdit}
+                    value={currentDraft[field.key]}
+                    onChange={(e) => updateCurrentField(field.key, e.target.value)}
+                    placeholder={`Tuliskan catatan perkembangan ${field.label.toLowerCase()} untuk periode ${activePeriode}...`}
+                    className="w-full px-3 py-2 rounded-xl text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white disabled:opacity-80"
+                  />
+                </div>
+              );
+            })}
           </div>
 
           {canEdit && (

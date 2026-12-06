@@ -457,10 +457,10 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 />
                 <div>
                   <p className="text-xs font-bold text-slate-900 dark:text-white">
-                    Login Sekali Klik
+                    Akun Terhubung Database (Login Sekali Klik)
                   </p>
                   <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                    Tampilkan daftar akun terhubung di bawah form login (nonaktifkan untuk produksi).
+                    Tampilkan atau sembunyikan daftar akun login cepat di bawah form masuk (bawaan: disembunyikan).
                   </p>
                 </div>
               </label>
@@ -486,10 +486,28 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             </div>
 
             {draft.allow_registration && (
-              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70 space-y-2.5">
-                <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                  Peran Akun yang Diizinkan Saat Daftar Mandiri
-                </p>
+              <div className="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                    Peran Akun yang Diizinkan Saat Daftar Mandiri
+                  </p>
+                  {(draft.allowed_register_roles.includes('Admin') ||
+                    draft.allowed_register_roles.includes('Guru Wali')) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          allowed_register_roles: ['Orang Tua', 'Siswa'],
+                        }))
+                      }
+                      className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      Terapkan Standar Aman (Orang Tua &amp; Siswa)
+                    </button>
+                  )}
+                </div>
+
                 <div className="flex flex-wrap gap-2">
                   {ALL_ROLES.map((item) => {
                     const active = draft.allowed_register_roles.includes(item.role);
@@ -510,8 +528,57 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                     );
                   })}
                 </div>
+
+                {(draft.allowed_register_roles.includes('Admin') ||
+                  draft.allowed_register_roles.includes('Guru Wali')) && (
+                  <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-800 rounded-lg px-3 py-2">
+                    <strong>Perhatian:</strong> Pendaftaran mandiri untuk peran{' '}
+                    <strong>Admin</strong> atau <strong>Guru Wali</strong> sebaiknya dimatikan agar
+                    pengunjung halaman login tidak dapat membuat akun pengelola tanpa persetujuan
+                    Admin. Gunakan menu <em>Tambah Akun</em> untuk membuat akun staf sekolah.
+                  </p>
+                )}
               </div>
             )}
+
+            {/* Ringkasan Matriks Hak Akses 4 Peran */}
+            <div className="p-4 rounded-xl bg-slate-50/70 dark:bg-slate-800/40 border border-slate-200/70 dark:border-slate-700/70 space-y-2.5">
+              <p className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                Ringkasan Hak Akses Peran Pengguna
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-[11px]">
+                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70">
+                  <p className="font-bold text-indigo-700 dark:text-indigo-300">
+                    Admin (Koordinator BK)
+                  </p>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                    Akses penuh seluruh murid, penugasan perwalian guru, manajemen semua akun &amp;
+                    peran, pengumuman, cetak F4, serta pengaturan sistem.
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70">
+                  <p className="font-bold text-blue-700 dark:text-blue-300">Guru Wali</p>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                    Mengelola murid perwaliannya (profil, presensi 5 aspek, jurnal, kunci data,
+                    cetak F4) serta membuat/menautkan akun Orang Tua &amp; Siswa dampingan.
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70">
+                  <p className="font-bold text-emerald-700 dark:text-emerald-300">Orang Tua</p>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                    Mode pantau (baca saja) profil, kehadiran, 5 aspek, &amp; jurnal anak tertaut,
+                    ditambah konsultasi chat dengan Guru Wali serta info sekolah.
+                  </p>
+                </div>
+                <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-700/70">
+                  <p className="font-bold text-amber-700 dark:text-amber-300">Siswa</p>
+                  <p className="text-slate-600 dark:text-slate-400 mt-0.5">
+                    Mengisi biodata &amp; refleksi diri hingga dikunci Guru Wali, melihat presensi,
+                    5 aspek, riwayat bimbingan, pengumuman, dan tanya Guru Wali.
+                  </p>
+                </div>
+              </div>
+            </div>
           </section>
 
           {/* 3. Tema & Warna Tampilan */}
@@ -792,7 +859,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 </div>
 
                 <div className="mt-2.5 flex items-center justify-between text-[9px] opacity-75">
-                  <span>Login Sekali Klik: {draft.show_quick_login ? 'Aktif' : 'Nonaktif'}</span>
+                  <span>Akun Sekali Klik: {draft.show_quick_login ? 'Ditampilkan' : 'Disembunyikan'}</span>
                   <span>Data Demo: {draft.show_demo_seed ? 'Aktif' : 'Nonaktif'}</span>
                 </div>
               </div>

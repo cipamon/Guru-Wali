@@ -8,10 +8,20 @@ export interface WcUser {
   password: string;
   linked_student_id?: string;
   jabatan?: string;
+  foto_url?: string;
   created_at?: string;
 }
 
 export type EvaluasiPeriode = '3 Bulan' | '6 Bulan' | '9 Bulan' | '1 Tahun';
+
+export type AspectFieldKey =
+  | 'akademik'
+  | 'karakter'
+  | 'sosial_emosional'
+  | 'kedisiplinan'
+  | 'potensi_minat';
+
+export type AspectScoreMap = Partial<Record<AspectFieldKey, number>>;
 
 export interface PerkembanganSnapshot {
   akademik: string;
@@ -19,6 +29,7 @@ export interface PerkembanganSnapshot {
   sosial_emosional: string;
   kedisiplinan: string;
   potensi_minat: string;
+  scores?: AspectScoreMap;
   updated_at?: string;
 }
 

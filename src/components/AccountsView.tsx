@@ -12,8 +12,15 @@ import {
   EyeOff,
   Sparkles,
 } from 'lucide-react';
-import { deleteDoc, doc, setDoc, updateDoc } from 'firebase/firestore';
-import { COLLECTIONS, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { doc, setDoc, writeBatch } from 'firebase/firestore';
+import {
+  COLLECTIONS,
+  db,
+  handleFirestoreError,
+  OperationType,
+  sanitizeStudentForFirestore,
+  sanitizeUserForFirestore,
+} from '../lib/firebase';
 import {
   downloadRecordsXlsTemplate,
   exportRecordsToPdf,
@@ -22,8 +29,11 @@ import {
   importRecordsFromFile,
   triggerTablePrint,
 } from '../lib/docExportImport';
+import { normalizeExternalImageUrl } from '../lib/imageUtils';
 import { PerwalianAssignmentPanel } from './PerwalianAssignmentPanel';
 import { DataActionsBar } from './DataActionsBar';
+import { ProfilePhotoPicker } from './ProfilePhotoPicker';
+import { UserAvatar } from './UserAvatar';
 import type { UserRole, WcStudent, WcUser } from '../types/waliconnect';
 
 interface AccountsViewProps {
@@ -70,19 +80,48 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [password, setPassword] = useState('123');
   const [showPin, setShowPin] = useState(false);
   const [jabatan, setJabatan] = useState('');
-  const [linkedStudentId, setLinkedStudentId] = useState(students[0]?.id || '');
+  const [fotoUrl, setFotoUrl] = useState('');
+  const anyPerwalianConfigured = students.some((s) => Boolean(s.guru_wali_id));
+  const scopedStudents =
+    isAdmin || !anyPerwalianConfigured
+      ? students
+      : students.filter((s) => s.guru_wali_id === currentUser.id);
+  const scopedStudentIds = new Set(scopedStudents.map((s) => s.id));
+
+  const [linkedStudentId, setLinkedStudentId] = useState(scopedStudents[0]?.id || '');
   const [busy, setBusy] = useState(false);
   const [roleFilter, setRoleFilter] = useState<'Semua' | UserRole>('Semua');
 
   const [editingUser, setEditingUser] = useState<WcUser | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [editError, setEditError] = useState('');
 
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
 
+  const visibleUsers =
+    isAdmin || !anyPerwalianConfigured
+      ? users
+      : users.filter(
+          (u) =>
+            u.id === currentUser.id ||
+            u.role === 'Admin' ||
+            u.role === 'Guru Wali' ||
+            !u.linked_student_id ||
+            scopedStudentIds.has(u.linked_student_id)
+        );
+
+  const canModifyAccount = (target: WcUser) => {
+    if (isAdmin) return true;
+    if (currentUser.role !== 'Guru Wali') return false;
+    if (target.role !== 'Orang Tua' && target.role !== 'Siswa') return false;
+    if (!anyPerwalianConfigured) return true;
+    return !target.linked_student_id || scopedStudentIds.has(target.linked_student_id);
+  };
+
   const filteredUsers =
-    roleFilter === 'Semua' ? users : users.filter((u) => u.role === roleFilter);
+    roleFilter === 'Semua' ? visibleUsers : visibleUsers.filter((u) => u.role === roleFilter);
   const allIds = filteredUsers.map((u) => u.id);
   const activeChecked = checkedIds.filter((id) => allIds.includes(id));
   const allSelected = allIds.length > 0 && activeChecked.length === allIds.length;
@@ -161,21 +200,34 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
     setBusy(true);
     try {
-      const id = `usr-${Date.now()}`;
-      const newUser: WcUser = {
+      const id = `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const resolvedRole: UserRole = isAdmin ? role : role === 'Siswa' ? 'Siswa' : 'Orang Tua';
+      const isStaffRole = resolvedRole === 'Guru Wali' || resolvedRole === 'Admin';
+      const allowedLinkId =
+        !isStaffRole &&
+        linkedStudentId &&
+        (isAdmin || !anyPerwalianConfigured || scopedStudentIds.has(linkedStudentId))
+          ? linkedStudentId
+          : '';
+      const normalizedFoto = fotoUrl.trim()
+        ? normalizeExternalImageUrl(fotoUrl) || fotoUrl.trim()
+        : '';
+      const newUser = sanitizeUserForFirestore({
         id,
         nama: cleanNama,
         nip: cleanNip,
-        role,
+        role: resolvedRole,
         password: cleanPin,
-        ...(linkedStudentId ? { linked_student_id: linkedStudentId } : {}),
-        jabatan: (jabatan.trim() || defaultJabatanFor(role, linkedStudentId)).slice(0, 160),
+        ...(allowedLinkId ? { linked_student_id: allowedLinkId } : {}),
+        jabatan: (jabatan.trim() || defaultJabatanFor(resolvedRole, allowedLinkId)).slice(0, 160),
+        ...(normalizedFoto ? { foto_url: normalizedFoto } : {}),
         created_at: new Date().toISOString(),
-      };
+      });
       await setDoc(doc(db, COLLECTIONS.users, id), newUser);
       setNama('');
       setNip('');
       setJabatan('');
+      setFotoUrl('');
       setNotice(`Akun "${newUser.nama}" (${newUser.role}) berhasil ditambahkan dan siap digunakan untuk login.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal menyimpan akun baru.');
@@ -187,25 +239,92 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
   const handleSaveEditUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!editingUser || !editingUser.nama.trim() || !editingUser.nip.trim()) return;
+    if (!editingUser) return;
+    setEditError('');
+    const cleanNama = editingUser.nama.trim();
+    const cleanNip = editingUser.nip.trim();
+    if (!cleanNama || !cleanNip) {
+      setEditError('Nama Lengkap dan NIP/NIS/Login wajib diisi.');
+      return;
+    }
+    const prevUser = users.find((u) => u.id === editingUser.id);
+    if (prevUser && !canModifyAccount(prevUser)) {
+      setEditError('Anda tidak memiliki izin mengubah akun ini.');
+      return;
+    }
+    const duplicate = users.find(
+      (u) => u.id !== editingUser.id && u.nip.trim().toLowerCase() === cleanNip.toLowerCase()
+    );
+    if (duplicate) {
+      setEditError(
+        `ID Login / NIP "${cleanNip}" sudah digunakan oleh akun "${duplicate.nama}".`
+      );
+      return;
+    }
+
     setSavingEdit(true);
     try {
-      const payload: WcUser = {
+      const nextRole = isAdmin ? editingUser.role : prevUser?.role || editingUser.role;
+      const isNextStaff = nextRole === 'Guru Wali' || nextRole === 'Admin';
+      const normalizedEditFoto = (editingUser.foto_url || '').trim()
+        ? normalizeExternalImageUrl(editingUser.foto_url) || (editingUser.foto_url || '').trim()
+        : '';
+      const validEditStudentId =
+        !isNextStaff &&
+        editingUser.linked_student_id &&
+        (isAdmin || !anyPerwalianConfigured || scopedStudentIds.has(editingUser.linked_student_id))
+          ? editingUser.linked_student_id
+          : '';
+      const payload = sanitizeUserForFirestore({
         id: editingUser.id,
-        nama: editingUser.nama.trim(),
-        nip: editingUser.nip.trim(),
-        role: editingUser.role,
+        nama: cleanNama,
+        nip: cleanNip,
+        role: nextRole,
         password: editingUser.password.trim() || '123',
-        jabatan: (editingUser.jabatan?.trim() || editingUser.role).slice(0, 160),
-        ...(editingUser.linked_student_id
-          ? { linked_student_id: editingUser.linked_student_id }
-          : {}),
+        jabatan: (editingUser.jabatan?.trim() || nextRole).slice(0, 160),
+        ...(normalizedEditFoto ? { foto_url: normalizedEditFoto } : {}),
+        ...(validEditStudentId ? { linked_student_id: validEditStudentId } : {}),
         ...(editingUser.created_at ? { created_at: editingUser.created_at } : {}),
-      };
-      await setDoc(doc(db, COLLECTIONS.users, editingUser.id), payload);
-      setNotice(`Akun "${editingUser.nama}" berhasil diperbarui.`);
+      });
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, COLLECTIONS.users, editingUser.id), payload);
+
+      const wasStaff = prevUser?.role === 'Guru Wali' || prevUser?.role === 'Admin';
+      if (wasStaff) {
+        const now = new Date().toISOString();
+        const assignedStudents = students.filter((s) => s.guru_wali_id === editingUser.id);
+        if (!isNextStaff) {
+          assignedStudents.forEach((st) => {
+            batch.set(
+              doc(db, COLLECTIONS.students, st.id),
+              sanitizeStudentForFirestore({
+                ...st,
+                guru_wali_id: '',
+                guru_wali_nama: '',
+                updated_at: now,
+              })
+            );
+          });
+        } else if (prevUser && payload.nama !== prevUser.nama) {
+          assignedStudents.forEach((st) => {
+            batch.set(
+              doc(db, COLLECTIONS.students, st.id),
+              sanitizeStudentForFirestore({
+                ...st,
+                guru_wali_nama: payload.nama,
+                updated_at: now,
+              })
+            );
+          });
+        }
+      }
+
+      await batch.commit();
+      setNotice(`Akun "${payload.nama}" berhasil diperbarui dan disinkronkan.`);
       setEditingUser(null);
     } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Gagal memperbarui akun.');
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.users}/${editingUser.id}`);
     } finally {
       setSavingEdit(false);
@@ -213,20 +332,52 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   };
 
   const handleUpdateLink = async (userId: string, studentId: string) => {
+    const targetUser = users.find((u) => u.id === userId);
+    if (!targetUser || !canModifyAccount(targetUser)) return;
+    if (studentId && !isAdmin && anyPerwalianConfigured && !scopedStudentIds.has(studentId)) return;
     try {
-      await updateDoc(doc(db, COLLECTIONS.users, userId), {
-        linked_student_id: studentId,
+      const payload = sanitizeUserForFirestore({
+        ...targetUser,
+        linked_student_id: studentId || '',
       });
+      await setDoc(doc(db, COLLECTIONS.users, userId), payload);
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.users}/${userId}`);
     }
   };
 
   const handleUpdateRole = async (userId: string, newRole: UserRole) => {
+    if (!isAdmin) return;
+    const targetUser = users.find((u) => u.id === userId);
+    if (!targetUser) return;
     try {
-      await updateDoc(doc(db, COLLECTIONS.users, userId), {
-        role: newRole,
-      });
+      const isNextStaff = newRole === 'Guru Wali' || newRole === 'Admin';
+      const batch = writeBatch(db);
+      batch.set(
+        doc(db, COLLECTIONS.users, userId),
+        sanitizeUserForFirestore({
+          ...targetUser,
+          role: newRole,
+          ...(isNextStaff ? { linked_student_id: '' } : {}),
+        })
+      );
+      if (newRole !== 'Guru Wali' && newRole !== 'Admin') {
+        const now = new Date().toISOString();
+        students
+          .filter((s) => s.guru_wali_id === userId)
+          .forEach((st) => {
+            batch.set(
+              doc(db, COLLECTIONS.students, st.id),
+              sanitizeStudentForFirestore({
+                ...st,
+                guru_wali_id: '',
+                guru_wali_nama: '',
+                updated_at: now,
+              })
+            );
+          });
+      }
+      await batch.commit();
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.users}/${userId}`);
     }
@@ -234,9 +385,31 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
   const handleDelete = async (userId: string) => {
     if (userId === currentUser.id) return;
+    const targetUser = users.find((u) => u.id === userId);
+    if (targetUser && !canModifyAccount(targetUser)) {
+      setActionError('Hanya Admin yang dapat menghapus akun Guru Wali atau Admin lain.');
+      return;
+    }
     try {
-      await deleteDoc(doc(db, COLLECTIONS.users, userId));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, COLLECTIONS.users, userId));
+      const now = new Date().toISOString();
+      students
+        .filter((s) => s.guru_wali_id === userId)
+        .forEach((st) => {
+          batch.set(
+            doc(db, COLLECTIONS.students, st.id),
+            sanitizeStudentForFirestore({
+              ...st,
+              guru_wali_id: '',
+              guru_wali_nama: '',
+              updated_at: now,
+            })
+          );
+        });
+      await batch.commit();
       setCheckedIds((prev) => prev.filter((item) => item !== userId));
+      setNotice(`Akun "${targetUser?.nama || userId}" berhasil dihapus.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `${COLLECTIONS.users}/${userId}`);
     }
@@ -246,15 +419,34 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     setActionError('');
     setNotice('');
     try {
-      const deletableIds = activeChecked.filter((id) => id !== currentUser.id);
-      if (deletableIds.length === 0) {
-        setActionError('Akun yang sedang aktif digunakan tidak dapat dihapus.');
+      const deletableUsers = users.filter(
+        (u) => activeChecked.includes(u.id) && u.id !== currentUser.id && canModifyAccount(u)
+      );
+      if (deletableUsers.length === 0) {
+        setActionError('Tidak ada akun terpilih yang dapat dihapus (akun aktif atau akun Admin/Guru Wali terlindungi).');
         return;
       }
-      await Promise.all(
-        deletableIds.map((id) => deleteDoc(doc(db, COLLECTIONS.users, id)))
-      );
-      setNotice(`${deletableIds.length} akun pengguna berhasil dihapus.`);
+      const deletableSet = new Set(deletableUsers.map((u) => u.id));
+      const batch = writeBatch(db);
+      deletableUsers.forEach((u) => {
+        batch.delete(doc(db, COLLECTIONS.users, u.id));
+      });
+      const now = new Date().toISOString();
+      students
+        .filter((s) => (s.guru_wali_id ? deletableSet.has(s.guru_wali_id) : false))
+        .forEach((st) => {
+          batch.set(
+            doc(db, COLLECTIONS.students, st.id),
+            sanitizeStudentForFirestore({
+              ...st,
+              guru_wali_id: '',
+              guru_wali_nama: '',
+              updated_at: now,
+            })
+          );
+        });
+      await batch.commit();
+      setNotice(`${deletableUsers.length} akun pengguna berhasil dihapus.`);
       setCheckedIds([]);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal menghapus akun terpilih.');
@@ -310,39 +502,49 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       const baseTs = Date.now();
       const imported: WcUser[] = [];
 
+      const seenNips = new Set(users.map((u) => u.nip.trim().toLowerCase()));
       rows.forEach((row, idx) => {
         const nm = pickAccountCell(row, 'Nama', 'Nama Akun', 'Nama Lengkap');
         const loginId = pickAccountCell(row, 'NIP_Login', 'NIP', 'NIS', 'Login');
         if (!nm || !loginId) return;
+        const nipKey = loginId.trim().toLowerCase();
+        if (seenNips.has(nipKey)) return;
+        seenNips.add(nipKey);
+
         const rawRole = pickAccountCell(row, 'Peran', 'Role') || 'Orang Tua';
         const resolvedRole = normalizeUserRole(rawRole, isAdmin);
         const pin = pickAccountCell(row, 'PIN', 'Password', 'Sandi') || '123';
         const linkedRaw = pickAccountCell(row, 'Murid Tertaut', 'Murid', 'Nama Murid', 'NIS Murid');
-        const matchedStudent = students.find(
-          (s) =>
-            s.nama_lengkap.toLowerCase() === linkedRaw.toLowerCase() ||
-            s.nis.toLowerCase() === linkedRaw.toLowerCase()
-        );
+        const matchedStudent =
+          resolvedRole === 'Guru Wali' || resolvedRole === 'Admin'
+            ? undefined
+            : scopedStudents.find(
+                (s) =>
+                  s.nama_lengkap.toLowerCase() === linkedRaw.toLowerCase() ||
+                  s.nis.toLowerCase() === linkedRaw.toLowerCase()
+              );
 
-        imported.push({
-          id: `usr-imp-${baseTs}-${idx}`,
-          nama: nm,
-          nip: loginId,
-          role: resolvedRole,
-          password: pin,
-          ...(matchedStudent ? { linked_student_id: matchedStudent.id } : {}),
-          jabatan: resolvedRole,
-          created_at: new Date().toISOString(),
-        });
+        imported.push(
+          sanitizeUserForFirestore({
+            id: `usr-imp-${baseTs}-${idx}`,
+            nama: nm,
+            nip: loginId,
+            role: resolvedRole,
+            password: pin,
+            ...(matchedStudent ? { linked_student_id: matchedStudent.id } : {}),
+            jabatan: resolvedRole,
+            created_at: new Date().toISOString(),
+          })
+        );
       });
 
       if (imported.length === 0) {
-        throw new Error('Tidak ada baris akun valid (wajib ada Nama dan NIP_Login).');
+        throw new Error('Tidak ada baris akun baru yang valid (atau semua NIP_Login sudah terdaftar).');
       }
 
-      await Promise.all(
-        imported.map((u) => setDoc(doc(db, COLLECTIONS.users, u.id), u))
-      );
+      const batch = writeBatch(db);
+      imported.forEach((u) => batch.set(doc(db, COLLECTIONS.users, u.id), u));
+      await batch.commit();
       setNotice(`Berhasil mengimpor ${imported.length} akun pengguna.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal mengimpor data akun.');
@@ -358,7 +560,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       getStudentLabel(u.linked_student_id),
     ]);
 
-  const studentsMissingAccount = students.filter((st) => {
+  const studentsMissingAccount = scopedStudents.filter((st) => {
     const hasStudentAcc = users.some(
       (u) => u.role === 'Siswa' && u.linked_student_id === st.id
     );
@@ -388,7 +590,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             </div>
           </div>
           <span className="text-[11px] font-semibold px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300">
-            Total Akun: {users.length}
+            Total Akun: {visibleUsers.length}
           </span>
         </div>
 
@@ -427,7 +629,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             </label>
             <select
               value={role}
-              onChange={(e) => setRole(e.target.value as UserRole)}
+              onChange={(e) => {
+                const nextRole = e.target.value as UserRole;
+                setRole(nextRole);
+                if (nextRole === 'Guru Wali' || nextRole === 'Admin') {
+                  setLinkedStudentId('');
+                } else if (!linkedStudentId && scopedStudents[0]?.id) {
+                  setLinkedStudentId(scopedStudents[0].id);
+                }
+              }}
               className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
             >
               <option value="Orang Tua">Orang Tua</option>
@@ -439,15 +649,22 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
           <div>
             <label className="block text-[11px] font-semibold mb-1 text-slate-700 dark:text-slate-300">
-              Tautkan Murid (Opsional untuk Guru/Admin)
+              {role === 'Guru Wali' || role === 'Admin'
+                ? 'Tautan Murid (Khusus Orang Tua / Siswa)'
+                : 'Tautkan Murid'}
             </label>
             <select
-              value={linkedStudentId}
+              disabled={role === 'Guru Wali' || role === 'Admin'}
+              value={role === 'Guru Wali' || role === 'Admin' ? '' : linkedStudentId}
               onChange={(e) => setLinkedStudentId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+              className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-60"
             >
-              <option value="">-- Tidak Tertaut --</option>
-              {students.map((s) => (
+              <option value="">
+                {role === 'Guru Wali' || role === 'Admin'
+                  ? '-- Ditetapkan via Panel Perwalian --'
+                  : '-- Tidak Tertaut --'}
+              </option>
+              {scopedStudents.map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.nama_lengkap} ({s.kelas})
                 </option>
@@ -500,6 +717,18 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 <span>Simpan Akun</span>
               </button>
             </div>
+          </div>
+
+          <div className="sm:col-span-2 lg:col-span-3">
+            <ProfilePhotoPicker
+              value={fotoUrl}
+              onChange={setFotoUrl}
+              userId="new-account"
+              nama={nama}
+              jabatan={jabatan}
+              role={role}
+              compact={true}
+            />
           </div>
         </form>
 
@@ -586,7 +815,14 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             canManage={canManage}
             onEditSelected={() => {
               const found = users.find((u) => u.id === activeChecked[0]);
-              if (found) setEditingUser({ ...found });
+              if (found) {
+                if (!canModifyAccount(found)) {
+                  setActionError('Hanya Admin yang dapat mengubah akun Guru Wali atau Admin.');
+                  return;
+                }
+                setEditError('');
+                setEditingUser({ ...found });
+              }
             }}
             onBulkDelete={handleBulkDelete}
             bulkDeleteLabel="akun pengguna"
@@ -688,7 +924,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       </button>
                     </td>
                     <td className="py-3 px-4 font-semibold text-slate-900 dark:text-white">
-                      {u.nama}
+                      <div className="flex items-center gap-2.5">
+                        <UserAvatar
+                          user={u}
+                          students={students}
+                          sizeClass="w-8 h-8"
+                          textClass="text-[10px]"
+                        />
+                        <span className="truncate">{u.nama}</span>
+                      </div>
                     </td>
                     <td className="py-3 px-4 font-mono-tabular text-slate-600 dark:text-slate-300">
                       {u.nip}
@@ -712,30 +956,42 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                       )}
                     </td>
                     <td className="py-3 px-4">
-                      <select
-                        value={u.linked_student_id || ''}
-                        onChange={(e) => handleUpdateLink(u.id, e.target.value)}
-                        className="px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs"
-                      >
-                        <option value="">-- Tidak Tertaut --</option>
-                        {students.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.nama_lengkap} ({s.kelas})
-                          </option>
-                        ))}
-                      </select>
+                      {u.role === 'Guru Wali' || u.role === 'Admin' ? (
+                        <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium">
+                          Perwalian: {students.filter((s) => s.guru_wali_id === u.id).length} murid
+                        </span>
+                      ) : (
+                        <select
+                          disabled={!canModifyAccount(u)}
+                          value={u.linked_student_id || ''}
+                          onChange={(e) => handleUpdateLink(u.id, e.target.value)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs disabled:opacity-60"
+                        >
+                          <option value="">-- Tidak Tertaut --</option>
+                          {scopedStudents.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.nama_lengkap} ({s.kelas})
+                            </option>
+                          ))}
+                        </select>
+                      )}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => setEditingUser({ ...u })}
-                          className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 cursor-pointer"
-                          title="Edit Akun"
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                        {u.id !== currentUser.id && (
+                        {canModifyAccount(u) && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditError('');
+                              setEditingUser({ ...u });
+                            }}
+                            className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 cursor-pointer"
+                            title="Edit Akun"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                        )}
+                        {u.id !== currentUser.id && canModifyAccount(u) && (
                           <button
                             type="button"
                             onClick={() => handleDelete(u.id)}
@@ -757,8 +1013,8 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
       {/* Modal Edit Akun */}
       {editingUser && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-md shadow-xl">
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg shadow-xl my-auto">
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">
                 Edit Akun Pengguna
@@ -772,7 +1028,23 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               </button>
             </div>
 
-            <form onSubmit={handleSaveEditUser} className="p-6 space-y-3.5">
+            <form onSubmit={handleSaveEditUser} className="p-6 space-y-3.5 max-h-[82vh] overflow-y-auto">
+              {editError && (
+                <div className="px-3 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium">
+                  {editError}
+                </div>
+              )}
+
+              <ProfilePhotoPicker
+                value={editingUser.foto_url || ''}
+                onChange={(nextUrl) => setEditingUser({ ...editingUser, foto_url: nextUrl })}
+                userId={editingUser.id}
+                nama={editingUser.nama}
+                jabatan={editingUser.jabatan}
+                role={editingUser.role}
+                compact={true}
+              />
+
               <div>
                 <label className="block text-xs font-semibold mb-1">Nama Lengkap *</label>
                 <input
@@ -837,23 +1109,25 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 />
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold mb-1">Murid Tertaut</label>
-                <select
-                  value={editingUser.linked_student_id || ''}
-                  onChange={(e) =>
-                    setEditingUser({ ...editingUser, linked_student_id: e.target.value })
-                  }
-                  className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
-                >
-                  <option value="">-- Tidak Tertaut --</option>
-                  {students.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.nama_lengkap} ({s.kelas})
-                    </option>
-                  ))}
-                </select>
-              </div>
+              {editingUser.role !== 'Guru Wali' && editingUser.role !== 'Admin' && (
+                <div>
+                  <label className="block text-xs font-semibold mb-1">Murid Tertaut</label>
+                  <select
+                    value={editingUser.linked_student_id || ''}
+                    onChange={(e) =>
+                      setEditingUser({ ...editingUser, linked_student_id: e.target.value })
+                    }
+                    className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  >
+                    <option value="">-- Tidak Tertaut --</option>
+                    {scopedStudents.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.nama_lengkap} ({s.kelas})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
 
               <div className="flex justify-end gap-2 pt-2">
                 <button

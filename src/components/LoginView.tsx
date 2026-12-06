@@ -4,15 +4,17 @@ import {
   EyeOff,
   Sun,
   Moon,
-  LogIn,
-  UserPlus,
-  Database,
+  User,
+  Lock,
+  BadgeInfo,
   ShieldCheck,
   GraduationCap,
   Users,
   UserCheck,
   Briefcase,
+  Database,
   Loader2,
+  ChevronRight,
 } from 'lucide-react';
 import { doc, setDoc } from 'firebase/firestore';
 import {
@@ -23,8 +25,11 @@ import {
   db,
   handleFirestoreError,
   OperationType,
+  sanitizeStudentForFirestore,
+  sanitizeUserForFirestore,
 } from '../lib/firebase';
-import { getLoginBgPreset } from '../lib/themeUtils';
+import { UserAvatar } from './UserAvatar';
+import { isTeacherRole } from '../lib/teacherAvatars';
 import type { UserRole, WcAppConfig, WcStudent, WcUser } from '../types/waliconnect';
 
 interface LoginViewProps {
@@ -39,7 +44,7 @@ interface LoginViewProps {
 }
 
 const ROLE_ICON: Record<UserRole, React.ReactNode> = {
-  'Guru Wali': <Briefcase className="w-4 h-4 text-blue-600 dark:text-blue-400" />,
+  'Guru Wali': <Briefcase className="w-4 h-4 text-[#5b3ce8] dark:text-[#a78bfa]" />,
   'Orang Tua': <Users className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />,
   Siswa: <GraduationCap className="w-4 h-4 text-amber-600 dark:text-amber-400" />,
   Admin: <ShieldCheck className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />,
@@ -65,7 +70,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const allowedRoles: UserRole[] =
     appConfig.allowed_register_roles && appConfig.allowed_register_roles.length > 0
       ? appConfig.allowed_register_roles
-      : ['Guru Wali', 'Orang Tua', 'Siswa', 'Admin'];
+      : ['Orang Tua', 'Siswa'];
 
   const [authTab, setAuthTab] = useState<'login' | 'register'>('login');
   const [identifier, setIdentifier] = useState('');
@@ -76,6 +81,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [regNip, setRegNip] = useState('');
   const [regRole, setRegRole] = useState<UserRole>(allowedRoles[0]);
   const [regPass, setRegPass] = useState('');
+  const [showRegPass, setShowRegPass] = useState(false);
   const [regStudentId, setRegStudentId] = useState('');
   const [regBusy, setRegBusy] = useState(false);
 
@@ -119,7 +125,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
     // Special dedicated admin account fallback & auto-registration to Firestore
     if (key === 'admin' && pwd === 'admin123') {
-      const adminUser: WcUser = {
+      const adminUser = sanitizeUserForFirestore({
         id: 'usr-admin-super',
         nama: 'Administrator Sekolah',
         nip: 'admin',
@@ -127,7 +133,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         password: 'admin123',
         jabatan: 'Akun Khusus Admin Sistem',
         created_at: new Date().toISOString(),
-      };
+      });
       try {
         await setDoc(doc(db, COLLECTIONS.users, adminUser.id), adminUser);
       } catch (err) {
@@ -162,11 +168,12 @@ export const LoginView: React.FC<LoginViewProps> = ({
     }
 
     const targetRole = allowedRoles.includes(regRole) ? regRole : allowedRoles[0];
+    const isStaffRole = targetRole === 'Guru Wali' || targetRole === 'Admin';
 
     setRegBusy(true);
     try {
-      const newId = `usr-${Date.now()}`;
-      let resolvedStudentId = regStudentId;
+      const newId = `usr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      let resolvedStudentId = isStaffRole ? '' : regStudentId;
 
       if (targetRole === 'Siswa' && !resolvedStudentId) {
         const matchedByNis = students.find(
@@ -175,7 +182,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
         if (matchedByNis) {
           resolvedStudentId = matchedByNis.id;
         } else {
-          const newStudentId = `std-${Date.now()}`;
+          const newStudentId = `std-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
           const newStudent = createEmptyStudent(newStudentId);
           newStudent.nama_lengkap = regNama.trim();
           newStudent.nama_panggilan = regNama.trim().split(' ')[0] || regNama.trim();
@@ -186,12 +193,15 @@ export const LoginView: React.FC<LoginViewProps> = ({
             a1_nama_lengkap: regNama.trim(),
             a2_nama_panggilan: newStudent.nama_panggilan,
           };
-          await setDoc(doc(db, COLLECTIONS.students, newStudentId), newStudent);
+          await setDoc(
+            doc(db, COLLECTIONS.students, newStudentId),
+            sanitizeStudentForFirestore(newStudent)
+          );
           resolvedStudentId = newStudentId;
         }
       }
 
-      const newUser: WcUser = {
+      const newUser = sanitizeUserForFirestore({
         id: newId,
         nama: regNama.trim(),
         nip: regNip.trim(),
@@ -207,7 +217,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
             ? 'Wali Murid'
             : 'Murid Dampingan',
         created_at: new Date().toISOString(),
-      };
+      });
       await setDoc(doc(db, COLLECTIONS.users, newId), newUser);
       setInfoMsg('Akun baru berhasil didaftarkan dan langsung masuk.');
       onLoginSuccess(newUser);
@@ -228,349 +238,387 @@ export const LoginView: React.FC<LoginViewProps> = ({
     setInfoMsg('Data demo ekosistem lengkap berhasil dimuat ke Firestore.');
   };
 
-  const bgPreset = getLoginBgPreset(appConfig.login_bg_preset);
   const logoSrc = appConfig.app_logo || DEFAULT_LOGO_URL;
   const appTitle = appConfig.app_name || DEFAULT_APP_CONFIG.app_name;
-  const appSubtitle = appConfig.app_subtitle || DEFAULT_APP_CONFIG.app_subtitle;
+  const schoolName = appConfig.school_name || DEFAULT_APP_CONFIG.school_name;
+  const isRegisterView = authTab === 'register' && appConfig.allow_registration;
 
   return (
     <div
-      className={`min-h-screen relative overflow-x-hidden flex flex-col items-center justify-center px-4 py-12 transition-colors duration-200 ${
-        darkMode ? 'text-slate-100' : 'text-slate-900'
-      }`}
+      className="min-h-screen relative overflow-x-hidden flex flex-col items-center justify-center px-4 py-10 transition-colors duration-200"
       style={{
-        background: darkMode ? bgPreset.darkGradient : bgPreset.lightGradient,
+        background: darkMode
+          ? 'linear-gradient(135deg, #0d1633 0%, #1e1645 50%, #38123b 100%)'
+          : 'linear-gradient(135deg, #3b82f6 0%, #6d5ce8 48%, #dc6ac9 100%)',
       }}
     >
-      {/* Subtle 3D Soft Geometric Circles */}
-      <div
-        aria-hidden="true"
-        className={`pointer-events-none fixed -top-24 -left-24 w-96 h-96 rounded-full blur-3xl opacity-60 ${
-          darkMode ? bgPreset.orb1Dark : bgPreset.orb1Light
-        }`}
-      />
-      <div
-        aria-hidden="true"
-        className={`pointer-events-none fixed bottom-0 -right-24 w-[28rem] h-[28rem] rounded-full blur-3xl opacity-55 ${
-          darkMode ? bgPreset.orb2Dark : bgPreset.orb2Light
-        }`}
-      />
-      <div
-        aria-hidden="true"
-        className={`pointer-events-none fixed top-1/3 left-10 w-36 h-36 rounded-full border opacity-30 ${
-          darkMode
-            ? 'border-blue-400/20 bg-gradient-to-br from-blue-500/10 to-transparent'
-            : 'border-white bg-gradient-to-br from-white/80 to-blue-100/40 shadow-lg'
-        }`}
-      />
-
-      {/* Top-Right Theme Switch */}
+      {/* Top-Right Theme Toggle */}
       <div className="fixed top-5 right-5 z-30">
         <button
           type="button"
           onClick={onToggleDark}
           aria-label={darkMode ? 'Aktifkan Tema Terang' : 'Aktifkan Tema Gelap'}
-          className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer ${
-            darkMode
-              ? 'bg-slate-800/80 text-amber-300 border border-slate-700 hover:bg-slate-700'
-              : 'bg-white/85 text-slate-700 border border-white shadow-sm hover:bg-white'
-          }`}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-white/20 hover:bg-white/30 text-white backdrop-blur-md border border-white/25 transition-colors cursor-pointer shrink-0"
         >
-          {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-          <span>{darkMode ? 'Tema Terang' : 'Tema Gelap'}</span>
+          {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          <span>{darkMode ? 'Terang' : 'Gelap'}</span>
         </button>
       </div>
 
-      {/* Main Auth Glass Card */}
-      <div className="relative z-10 w-full max-w-xl mt-6">
-        {/* Floating Center-Top 3D Logo Emblem */}
-        <div className="flex justify-center -mb-10 relative z-20">
+      {/* Main Centered Soft-Neumorphic Card */}
+      <div className="w-full max-w-[440px] rounded-[28px] bg-[#f8f9fc]/95 dark:bg-[#17152b]/95 backdrop-blur-xl px-6 py-8 sm:px-9 sm:py-9 shadow-[0_28px_60px_rgba(15,23,42,0.28)] border border-white/80 dark:border-white/10">
+        {/* Top Circular App Logo Emblem & Branding Inside Card */}
+        <div className="flex flex-col items-center text-center mb-6">
           <div
-            className={`w-20 h-20 rounded-2xl p-2 flex items-center justify-center transition-transform duration-200 hover:-translate-y-0.5 ${
-              darkMode
-                ? 'bg-slate-800 border border-slate-700 shadow-2xl'
-                : 'bg-white border border-white shadow-[0_14px_30px_rgba(37,99,235,0.18)]'
-            }`}
+            className="w-20 h-20 rounded-full p-1 shadow-[0_10px_25px_rgba(91,60,232,0.22)] mb-3.5"
+            style={{
+              background:
+                'linear-gradient(135deg, #ec6aa7 0%, #8658e8 52%, #478ff2 100%)',
+            }}
           >
-            <img
-              src={logoSrc}
-              alt={`Logo ${appTitle}`}
-              referrerPolicy="no-referrer"
-              className="w-full h-full object-contain rounded-xl"
-            />
+            <div className="w-full h-full rounded-full bg-white dark:bg-[#231f3f] p-2 flex items-center justify-center overflow-hidden">
+              <img
+                src={logoSrc}
+                alt={`Logo ${appTitle}`}
+                referrerPolicy="no-referrer"
+                className="w-full h-full object-contain rounded-full"
+              />
+            </div>
           </div>
+
+          <h1 className="text-2xl sm:text-[26px] font-extrabold tracking-tight text-[#252242] dark:text-white">
+            {appTitle}
+          </h1>
+          <p className="text-xs font-semibold text-[#5b3ce8] dark:text-[#a78bfa] mt-0.5">
+            {schoolName}
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5">
+            {isRegisterView
+              ? 'Daftar Akun · Buat akun baru portal perwalian'
+              : 'Masuk · Gunakan NIP, NIS, atau Username terdaftar'}
+          </p>
         </div>
 
-        <div
-          className={`rounded-3xl pt-14 pb-7 px-6 sm:px-9 transition-all ${
-            darkMode ? 'neumorphic-glass-dark' : 'neumorphic-glass-light'
-          }`}
-        >
-          <div className="text-center mb-6">
-            <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white">
-              {appTitle}
-            </h1>
-            <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 mt-1.5">
-              {appSubtitle}
-            </p>
+        {errorMsg && (
+          <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium">
+            {errorMsg}
           </div>
+        )}
+        {infoMsg && (
+          <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-xs text-indigo-700 dark:text-indigo-300 font-medium">
+            {infoMsg}
+          </div>
+        )}
 
-          {/* Auth Tab Switcher */}
-          {appConfig.allow_registration && (
-            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-200/70 dark:bg-slate-800/80 mb-6">
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthTab('login');
-                  setErrorMsg('');
-                }}
-                className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                  authTab === 'login'
-                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                <LogIn className="w-4 h-4" />
-                <span>Masuk Akun</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setAuthTab('register');
-                  setErrorMsg('');
-                }}
-                className={`flex items-center justify-center gap-2 py-2.5 px-3 rounded-lg text-xs sm:text-sm font-semibold transition-all cursor-pointer whitespace-nowrap ${
-                  authTab === 'register'
-                    ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-sm'
-                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
-                }`}
-              >
-                <UserPlus className="w-4 h-4" />
-                <span>Daftar Akun Baru</span>
-              </button>
-            </div>
-          )}
-
-          {errorMsg && (
-            <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium">
-              {errorMsg}
-            </div>
-          )}
-          {infoMsg && (
-            <div className="mb-4 px-3.5 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-xs text-emerald-700 dark:text-emerald-300 font-medium">
-              {infoMsg}
-            </div>
-          )}
-
-          {authTab === 'login' || !appConfig.allow_registration ? (
-            <form onSubmit={handleLoginSubmit} className="space-y-4">
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
-                  Username / NIP / NIS / Nama Lengkap
+        {!isRegisterView ? (
+          <form onSubmit={handleLoginSubmit} className="space-y-4">
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  NIP / NIS / Username
                 </label>
+              </div>
+              <div className="relative">
+                <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="Contoh: admin, 197804122005012008, atau 20241101"
-                  className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  placeholder="Masukkan NIP, NIS, atau Username"
+                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
                 />
               </div>
+            </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1.5">
+            <div>
+              <div className="flex items-center justify-between mb-1.5">
+                <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
                   Kata Sandi / PIN
                 </label>
-                <div className="relative">
-                  <input
-                    type={showPass ? 'text' : 'password'}
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    placeholder="Masukkan kata sandi atau PIN"
-                    className="w-full pl-3.5 pr-11 py-2.5 rounded-xl text-sm bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowPass((v) => !v)}
-                    aria-label={showPass ? 'Sembunyikan sandi' : 'Lihat sandi'}
-                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer p-1"
-                  >
-                    {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setErrorMsg('');
+                    setInfoMsg(
+                      'Lupa kata sandi atau PIN? Silakan hubungi Admin Sekolah atau Guru Wali untuk reset akun.'
+                    );
+                  }}
+                  className="text-[11px] font-medium text-[#4f67eb] dark:text-[#9cb0ff] hover:underline cursor-pointer"
+                >
+                  Lupa sandi?
+                </button>
               </div>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type={showPass ? 'text' : 'password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Masukkan kata sandi"
+                  className="w-full pl-10 pr-11 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPass((v) => !v)}
+                  aria-label={showPass ? 'Sembunyikan sandi' : 'Lihat sandi'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer p-1"
+                >
+                  {showPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
 
+            <div className="pt-1">
               <button
                 type="submit"
-                className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer"
+                style={{
+                  background: 'linear-gradient(90deg, #8e5ee8 0%, #4863eb 100%)',
+                }}
+                className="w-full py-3 px-4 rounded-xl text-white text-sm font-bold shadow-[0_10px_24px_rgba(79,99,235,0.34)] hover:opacity-95 active:scale-[0.99] transition-all cursor-pointer"
               >
-                Masuk ke Sistem
+                Masuk
               </button>
-            </form>
-          ) : (
-            <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Nama Lengkap
-                  </label>
-                  <input
-                    type="text"
-                    value={regNama}
-                    onChange={(e) => setRegNama(e.target.value)}
-                    placeholder="Nama lengkap & gelar"
-                    className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    NIP / NIS / No. HP
-                  </label>
-                  <input
-                    type="text"
-                    value={regNip}
-                    onChange={(e) => setRegNip(e.target.value)}
-                    placeholder="Nomor identitas login"
-                    className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
+            </div>
+          </form>
+        ) : (
+          <form onSubmit={handleRegisterSubmit} className="space-y-3.5">
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Nama Lengkap
+              </label>
+              <div className="relative">
+                <User className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={regNama}
+                  onChange={(e) => setRegNama(e.target.value)}
+                  placeholder="Masukkan nama lengkap"
+                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
+                />
               </div>
+            </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Pilih Peran Akun
-                  </label>
-                  <select
-                    value={regRole}
-                    onChange={(e) => setRegRole(e.target.value as UserRole)}
-                    className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    {allowedRoles.map((r) => (
-                      <option key={r} value={r}>
-                        {ROLE_LABELS[r]}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Kata Sandi / PIN
-                  </label>
-                  <input
-                    type="password"
-                    value={regPass}
-                    onChange={(e) => setRegPass(e.target.value)}
-                    placeholder="Buat sandi / PIN"
-                    className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  />
-                </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                NIP / NIS / No. HP
+              </label>
+              <div className="relative">
+                <BadgeInfo className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={regNip}
+                  onChange={(e) => setRegNip(e.target.value)}
+                  placeholder="Masukkan nomor identitas login"
+                  className="w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
+                />
               </div>
+            </div>
 
-              {(regRole === 'Orang Tua' || regRole === 'Siswa') && students.length > 0 && (
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                    Tautkan ke Profil Murid
-                  </label>
-                  <select
-                    value={regStudentId}
-                    onChange={(e) => setRegStudentId(e.target.value)}
-                    className="w-full px-3 py-2 rounded-xl text-sm bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    <option value="">-- Pilih Murid (Opsional) --</option>
-                    {students.map((s) => (
-                      <option key={s.id} value={s.id}>
-                        {s.nama_lengkap} ({s.kelas} · NIS {s.nis})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Peran Akun
+              </label>
+              <select
+                value={regRole}
+                onChange={(e) => setRegRole(e.target.value as UserRole)}
+                className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
+              >
+                {allowedRoles.map((r) => (
+                  <option key={r} value={r}>
+                    {ROLE_LABELS[r]}
+                  </option>
+                ))}
+              </select>
+            </div>
 
+            {(regRole === 'Orang Tua' || regRole === 'Siswa') && students.length > 0 && (
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                  Tautkan ke Profil Murid
+                </label>
+                <select
+                  value={regStudentId}
+                  onChange={(e) => setRegStudentId(e.target.value)}
+                  className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
+                >
+                  <option value="">-- Pilih Murid (Opsional) --</option>
+                  {students.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.nama_lengkap} ({s.kelas} · NIS {s.nis})
+                    </option>
+                  ))}
+                </select>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+                  {regRole === 'Orang Tua'
+                    ? 'Jika belum dipilih saat daftar, Guru Wali atau Admin dapat menautkan akun ke putra/putri Anda.'
+                    : 'Jika dikosongkan, sistem otomatis mencocokkan NIS atau membuat profil murid baru untuk Anda lengkapi.'}
+                </p>
+              </div>
+            )}
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
+                Kata Sandi / PIN
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type={showRegPass ? 'text' : 'password'}
+                  value={regPass}
+                  onChange={(e) => setRegPass(e.target.value)}
+                  placeholder="Buat kata sandi baru"
+                  className="w-full pl-10 pr-11 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowRegPass((v) => !v)}
+                  aria-label={showRegPass ? 'Sembunyikan sandi' : 'Lihat sandi'}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer p-1"
+                >
+                  {showRegPass ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
+            </div>
+
+            <div className="pt-1">
               <button
                 type="submit"
                 disabled={regBusy}
-                className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 disabled:opacity-60 text-white text-sm font-semibold shadow-sm transition-colors cursor-pointer inline-flex items-center justify-center gap-2"
+                style={{
+                  background: 'linear-gradient(90deg, #de66b9 0%, #6b4ce6 100%)',
+                }}
+                className="w-full py-3 px-4 rounded-xl text-white text-sm font-bold shadow-[0_10px_24px_rgba(107,76,230,0.34)] hover:opacity-95 disabled:opacity-60 active:scale-[0.99] transition-all cursor-pointer inline-flex items-center justify-center gap-2"
               >
                 {regBusy && <Loader2 className="w-4 h-4 animate-spin" />}
-                <span>Daftar &amp; Simpan ke Database</span>
+                <span>Daftar Akun</span>
               </button>
-            </form>
-          )}
+            </div>
+          </form>
+        )}
 
-          {/* Divider + Connected Accounts & Demo Seeder */}
-          {(appConfig.show_quick_login || appConfig.show_demo_seed) && (
-            <div className="mt-7 pt-5 border-t border-slate-200/80 dark:border-slate-700/80">
-              <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-                {appConfig.show_quick_login ? (
-                  <div className="flex items-center gap-2">
-                    <UserCheck className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                    <h2 className="text-xs font-bold text-slate-700 dark:text-slate-200">
-                      Akun Terhubung Database (Login Sekali Klik)
-                    </h2>
-                  </div>
-                ) : (
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    Pengisian Data Contoh
-                  </span>
-                )}
+        {/* Bottom Switcher Link (No Social Login Buttons) */}
+        {appConfig.allow_registration && (
+          <div className="mt-6 pt-5 border-t border-slate-200/80 dark:border-slate-700/70 text-center">
+            {!isRegisterView ? (
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Belum punya akun?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthTab('register');
+                    setErrorMsg('');
+                    setInfoMsg('');
+                  }}
+                  className="font-bold text-[#4f67eb] dark:text-[#9cb0ff] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <span>Daftar Baru</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </p>
+            ) : (
+              <p className="text-xs text-slate-600 dark:text-slate-400">
+                Sudah punya akun?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthTab('login');
+                    setErrorMsg('');
+                    setInfoMsg('');
+                  }}
+                  className="font-bold text-[#4f67eb] dark:text-[#9cb0ff] hover:underline inline-flex items-center gap-0.5 cursor-pointer"
+                >
+                  <span>Masuk</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </p>
+            )}
+          </div>
+        )}
 
-                {appConfig.show_demo_seed && (
-                  <button
-                    type="button"
-                    onClick={handleSeedClick}
-                    disabled={isSeeding}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 dark:bg-blue-600 text-white hover:bg-slate-800 dark:hover:bg-blue-700 disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
-                  >
-                    {isSeeding ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Database className="w-3.5 h-3.5" />
-                    )}
-                    <span>Muat Data Demo</span>
-                  </button>
-                )}
-              </div>
+        {/* Optional Quick Login & Demo Seeder Controlled by Admin */}
+        {(appConfig.show_quick_login || appConfig.show_demo_seed) && (
+          <div className="mt-5 pt-4 border-t border-slate-200/80 dark:border-slate-700/70">
+            <div
+              className={`flex flex-wrap items-center justify-between gap-2 ${
+                appConfig.show_quick_login ? 'mb-3' : ''
+              }`}
+            >
+              {appConfig.show_quick_login ? (
+                <div className="flex items-center gap-1.5">
+                  <UserCheck className="w-3.5 h-3.5 text-[#5b3ce8] dark:text-[#a78bfa]" />
+                  <h2 className="text-xs font-bold text-slate-700 dark:text-slate-200">
+                    Akun Terhubung Database (Login Sekali Klik)
+                  </h2>
+                </div>
+              ) : (
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Pengisian Data Contoh
+                </span>
+              )}
 
-              {appConfig.show_quick_login && (
-                <>
-                  {users.length === 0 ? (
-                    <div className="p-4 rounded-2xl bg-slate-100/80 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-center">
-                      <p className="text-xs text-slate-600 dark:text-slate-300">
-                        Database belum memiliki akun. Klik tombol <strong>Muat Data Demo</strong> untuk mengisi 2 murid lengkap, 4 akun multi-peran, jurnal, dan pengumuman.
-                      </p>
-                    </div>
+              {appConfig.show_demo_seed && (
+                <button
+                  type="button"
+                  onClick={handleSeedClick}
+                  disabled={isSeeding}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-semibold bg-white dark:bg-[#221e3f] border border-slate-200 dark:border-slate-700 text-[#5b3ce8] dark:text-[#c4b5fd] hover:bg-slate-50 dark:hover:bg-[#2c2750] disabled:opacity-60 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {isSeeding ? (
+                    <Loader2 className="w-3 h-3 animate-spin" />
                   ) : (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-56 overflow-y-auto pr-0.5">
-                      {users.map((u) => (
-                        <button
-                          key={u.id}
-                          type="button"
-                          onClick={() => onLoginSuccess(u)}
-                          className="text-left p-3 rounded-xl bg-white/80 dark:bg-slate-900/75 border border-slate-200/80 dark:border-slate-700/80 hover:border-blue-400 dark:hover:border-blue-500 hover:shadow-sm transition-all cursor-pointer flex items-start gap-2.5"
-                        >
-                          <div className="w-8 h-8 rounded-lg bg-slate-100 dark:bg-slate-800 flex items-center justify-center shrink-0 mt-0.5">
-                            {ROLE_ICON[u.role]}
-                          </div>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                              {u.nama}
-                            </p>
-                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                              {u.role} · <span className="font-mono-tabular">{u.nip}</span>
-                            </p>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
+                    <Database className="w-3 h-3" />
                   )}
-                </>
+                  <span>Muat Data Demo</span>
+                </button>
               )}
             </div>
-          )}
-        </div>
+
+            {appConfig.show_quick_login && (
+              <>
+                {users.length === 0 ? (
+                  <div className="p-3 rounded-xl bg-white/80 dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700 text-center">
+                    <p className="text-[11px] text-slate-600 dark:text-slate-300">
+                      Database belum memiliki akun. Klik <strong>Muat Data Demo</strong> untuk mengisi data contoh.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 gap-2 max-h-44 overflow-y-auto pr-0.5">
+                    {users.map((u) => (
+                      <button
+                        key={u.id}
+                        type="button"
+                        onClick={() => onLoginSuccess(u)}
+                        className="text-left p-2.5 rounded-xl bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700 hover:border-[#6b4ce6] transition-all cursor-pointer flex items-center gap-2.5"
+                      >
+                        {isTeacherRole(u.role) || u.foto_url ? (
+                          <UserAvatar
+                            user={u}
+                            students={students}
+                            sizeClass="w-8 h-8"
+                            textClass="text-[10px]"
+                          />
+                        ) : (
+                          <div className="w-8 h-8 rounded-full bg-slate-100 dark:bg-[#221e3f] flex items-center justify-center shrink-0">
+                            {ROLE_ICON[u.role]}
+                          </div>
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                            {u.nama}
+                          </p>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                            {u.role} · <span className="font-mono-tabular">{u.nip}</span>
+                          </p>
+                        </div>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
 };
-

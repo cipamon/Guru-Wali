@@ -23,7 +23,7 @@ service cloud.firestore {
 
     function isValidWcUser(data) {
       return data.keys().hasAll(['nama', 'nip', 'role', 'password'])
-        && data.keys().hasOnly(['id', 'nama', 'nip', 'role', 'password', 'linked_student_id', 'jabatan', 'created_at'])
+        && data.keys().hasOnly(['id', 'nama', 'nip', 'role', 'password', 'linked_student_id', 'jabatan', 'foto_url', 'created_at'])
         && isOptStr(data, 'id', 128)
         && isStr(data.nama, 1, 160)
         && isStr(data.nip, 1, 64)
@@ -31,6 +31,7 @@ service cloud.firestore {
         && isStr(data.password, 1, 128)
         && isOptStr(data, 'linked_student_id', 128)
         && isOptStr(data, 'jabatan', 160)
+        && isOptStr(data, 'foto_url', 600000)
         && isOptStr(data, 'created_at', 64);
     }
 

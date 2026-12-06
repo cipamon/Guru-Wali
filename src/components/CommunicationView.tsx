@@ -10,10 +10,18 @@ import {
   MessageSquare,
 } from 'lucide-react';
 import { doc, setDoc } from 'firebase/firestore';
-import { COLLECTIONS, db, handleFirestoreError, OperationType } from '../lib/firebase';
+import {
+  COLLECTIONS,
+  db,
+  handleFirestoreError,
+  OperationType,
+  resolveLinkedStudentForUser,
+  sanitizeMessageForFirestore,
+} from '../lib/firebase';
 import { compressImageFile } from '../lib/imageUtils';
 import { SmartPhoto } from './SmartPhoto';
 import { StudentInfoModal } from './StudentInfoModal';
+import { UserAvatar } from './UserAvatar';
 import type { UserRole, WcMessage, WcStudent, WcUser } from '../types/waliconnect';
 
 interface CommunicationViewProps {
@@ -65,19 +73,28 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
     setContactSearch(searchQuery);
   }, [searchQuery]);
 
+  const linkedStudent = useMemo(
+    () => (!isStaff ? resolveLinkedStudentForUser(currentUser, students) : undefined),
+    [isStaff, currentUser, students]
+  );
+
   const availableStudents = useMemo(
-    () =>
-      isStaff
-        ? students
-        : students.filter(
-            (s) => !currentUser.linked_student_id || s.id === currentUser.linked_student_id
-          ),
-    [isStaff, students, currentUser.linked_student_id]
+    () => (isStaff ? students : linkedStudent ? [linkedStudent] : []),
+    [isStaff, students, linkedStudent]
   );
 
   const availableAccounts = useMemo(
-    () => users.filter((u) => u.id !== currentUser.id),
-    [users, currentUser.id]
+    () =>
+      users.filter((u) => {
+        if (u.id === currentUser.id) return false;
+        if (isStaff) return true;
+        return (
+          u.role === 'Guru Wali' ||
+          u.role === 'Admin' ||
+          (Boolean(linkedStudent?.id) && u.linked_student_id === linkedStudent?.id)
+        );
+      }),
+    [users, currentUser.id, isStaff, linkedStudent?.id]
   );
 
   const uniqueClasses = useMemo(() => {
@@ -191,8 +208,8 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
 
     setSending(true);
     try {
-      const id = `msg-${Date.now()}`;
-      const payload: WcMessage = {
+      const id = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const payload = sanitizeMessageForFirestore({
         id,
         channel_type: channelType,
         target_id: activeTargetId,
@@ -202,7 +219,7 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
         text: text.trim(),
         ...(fotoUrl ? { foto_url: fotoUrl } : {}),
         created_at: new Date().toISOString(),
-      };
+      });
       await setDoc(doc(db, COLLECTIONS.messages, id), payload);
       setText('');
       setFotoUrl('');
@@ -417,7 +434,15 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <p className="font-bold truncate">{u.nama}</p>
+                    <div className="flex items-center gap-2 min-w-0">
+                      <UserAvatar
+                        user={u}
+                        students={students}
+                        sizeClass="w-7 h-7"
+                        textClass="text-[9px]"
+                      />
+                      <p className="font-bold truncate">{u.nama}</p>
+                    </div>
                     {stats.count > 0 && (
                       <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 text-[10px] font-semibold shrink-0">
                         <MessageSquare className="w-2.5 h-2.5" />
@@ -425,7 +450,7 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
                       </span>
                     )}
                   </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
                     {u.role} · {u.nip}
                   </p>
                   {stats.lastText && (
@@ -443,31 +468,41 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
       {/* Right Chat Thread */}
       <div className="lg:col-span-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl flex flex-col min-h-[540px] max-h-[700px]">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
-              {channelType === 'student'
-                ? 'Ruang Komunikasi Perwalian Murid'
-                : 'Pesan Langsung Antar Akun'}
-            </p>
-            {channelType === 'student' && activeStudent ? (
-              <button
-                type="button"
-                onClick={() => setInfoStudent(activeStudent)}
-                title="Klik nama untuk melihat pop-up informasi murid"
-                className="text-left text-base font-bold text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 hover:underline truncate cursor-pointer block max-w-full"
-              >
-                {activeTitle}
-              </button>
-            ) : (
-              <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
-                {activeTitle}
-              </h3>
+          <div className="flex items-center gap-3 min-w-0">
+            {channelType === 'account' && activeAccount && (
+              <UserAvatar
+                user={activeAccount}
+                students={students}
+                sizeClass="w-9 h-9"
+                textClass="text-xs"
+              />
             )}
-            {activeSubtitle && (
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                {activeSubtitle}
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold text-blue-600 dark:text-blue-400">
+                {channelType === 'student'
+                  ? 'Ruang Komunikasi Perwalian Murid'
+                  : 'Pesan Langsung Antar Akun'}
               </p>
-            )}
+              {channelType === 'student' && activeStudent ? (
+                <button
+                  type="button"
+                  onClick={() => setInfoStudent(activeStudent)}
+                  title="Klik nama untuk melihat pop-up informasi murid"
+                  className="text-left text-base font-bold text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 hover:underline truncate cursor-pointer block max-w-full"
+                >
+                  {activeTitle}
+                </button>
+              ) : (
+                <h3 className="text-base font-bold text-slate-900 dark:text-white truncate">
+                  {activeTitle}
+                </h3>
+              )}
+              {activeSubtitle && (
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                  {activeSubtitle}
+                </p>
+              )}
+            </div>
           </div>
 
           {/* Search inside active chat messages */}

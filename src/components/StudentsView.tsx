@@ -18,16 +18,19 @@ import {
   Lock,
   Unlock,
 } from 'lucide-react';
-import { deleteDoc, doc, setDoc, updateDoc } from 'firebase/firestore';
+import { doc, getDocs, query, setDoc, where, writeBatch } from 'firebase/firestore';
 import {
   COLLECTIONS,
+  colRef,
   createEmptyBkDetail,
   createEmptyStudent,
   db,
   handleFirestoreError,
   OperationType,
   resolveStudentInduk,
+  sanitizeLogForFirestore,
   sanitizeStudentForFirestore,
+  sanitizeUserForFirestore,
 } from '../lib/firebase';
 import {
   calcAttendancePct,
@@ -47,7 +50,7 @@ import { SmartPhoto } from './SmartPhoto';
 import { StudentInfoModal } from './StudentInfoModal';
 import { PerwalianIndukForm } from './PerwalianIndukForm';
 import { DataActionsBar } from './DataActionsBar';
-import type { BkDetail, UserRole, WcAppConfig, WcStudent, WcUser } from '../types/waliconnect';
+import type { BkDetail, UserRole, WcAppConfig, WcLog, WcStudent, WcUser } from '../types/waliconnect';
 
 interface StudentsViewProps {
   students: WcStudent[];
@@ -72,6 +75,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 }) => {
   const isStaff = role === 'Guru Wali' || role === 'Admin';
   const isSiswa = role === 'Siswa';
+  const isOrangTua = role === 'Orang Tua';
   const guruWaliUsers = users.filter((u) => u.role === 'Guru Wali' || u.role === 'Admin');
 
   const visibleStudents = isStaff
@@ -93,7 +97,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     : students.filter((s) =>
         linkedStudentId
           ? s.id === linkedStudentId
-          : currentUser
+          : isSiswa && currentUser
             ? s.nis.trim().toLowerCase() === currentUser.nip.trim().toLowerCase()
             : false
       );
@@ -124,7 +128,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     visibleStudents.find((s) => s.id === selectedId) ?? visibleStudents[0] ?? null;
 
   const isSelectedLocked = Boolean(selectedStudent?.data_locked);
-  const isReadOnlyForUser = !isStaff && isSelectedLocked;
+  const isReadOnlyForUser = isOrangTua || (!isStaff && isSelectedLocked);
   const actorLabel = currentUser ? `${currentUser.nama} (${currentUser.role})` : role;
 
   const [mandiriDraft, setMandiriDraft] = useState<{
@@ -208,6 +212,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   };
 
   const openEditModal = (st: WcStudent) => {
+    if (isOrangTua) {
+      setAiError('Mode pantau Orang Tua bersifat baca saja. Hubungi Guru Wali untuk perubahan data.');
+      return;
+    }
     if (!isStaff && st.data_locked) {
       setAiError('Data Anda sudah dikunci. Hubungi Guru Wali atau Admin untuk membuka kunci.');
       return;
@@ -239,6 +247,55 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setModalOpen(true);
   };
 
+  const syncStudentRelatedRecords = async (savedStudent: WcStudent, prevName?: string) => {
+    const batch = writeBatch(db);
+    let hasOps = false;
+
+    if (!prevName || prevName !== savedStudent.nama_lengkap) {
+      const logSnap = await getDocs(
+        query(colRef(COLLECTIONS.logs), where('student_id', '==', savedStudent.id))
+      );
+      logSnap.docs.forEach((d) => {
+        const logData: WcLog = { ...(d.data() as WcLog), id: d.id };
+        if (logData.student_name !== savedStudent.nama_lengkap) {
+          batch.set(
+            doc(db, COLLECTIONS.logs, d.id),
+            sanitizeLogForFirestore({
+              ...logData,
+              student_name: savedStudent.nama_lengkap,
+            })
+          );
+          hasOps = true;
+        }
+      });
+    }
+
+    const nisLower = savedStudent.nis.trim().toLowerCase();
+    if (nisLower) {
+      users
+        .filter(
+          (u) =>
+            u.role === 'Siswa' &&
+            !u.linked_student_id &&
+            u.nip.trim().toLowerCase() === nisLower
+        )
+        .forEach((u) => {
+          batch.set(
+            doc(db, COLLECTIONS.users, u.id),
+            sanitizeUserForFirestore({
+              ...u,
+              linked_student_id: savedStudent.id,
+            })
+          );
+          hasOps = true;
+        });
+    }
+
+    if (hasOps) {
+      await batch.commit();
+    }
+  };
+
   const handleSaveModal = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingStudent) return;
@@ -249,6 +306,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setSavingModal(true);
     try {
       const now = new Date().toISOString();
+      const prevStudent = students.find((s) => s.id === editingStudent.id);
       const composedTtl =
         [editingStudent.tempat_lahir?.trim(), editingStudent.tanggal_lahir?.trim()]
           .filter(Boolean)
@@ -256,9 +314,13 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       const normalizedFoto =
         normalizeExternalImageUrl(editingStudent.foto_url) || editingStudent.foto_url.trim();
       const ind = resolveStudentInduk(editingStudent);
+      const matchedGuru = editingStudent.guru_wali_id
+        ? users.find((u) => u.id === editingStudent.guru_wali_id)
+        : undefined;
       const nextLocked = isStaff ? Boolean(editingStudent.data_locked) : true;
       const payload: WcStudent = sanitizeStudentForFirestore({
         ...editingStudent,
+        guru_wali_nama: matchedGuru ? matchedGuru.nama : editingStudent.guru_wali_nama,
         foto_url: normalizedFoto,
         ttl: composedTtl,
         perwalian_induk: ind,
@@ -268,6 +330,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         updated_at: now,
       });
       await setDoc(doc(db, COLLECTIONS.students, payload.id), payload);
+      await syncStudentRelatedRecords(payload, prevStudent?.nama_lengkap);
       setSelectedId(payload.id);
       setModalOpen(false);
     } catch (err) {
@@ -279,9 +342,22 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
   const handleDeleteStudent = async (st: WcStudent) => {
     try {
-      await deleteDoc(doc(db, COLLECTIONS.students, st.id));
+      const batch = writeBatch(db);
+      batch.delete(doc(db, COLLECTIONS.students, st.id));
+      users
+        .filter((u) => u.linked_student_id === st.id)
+        .forEach((u) => {
+          batch.set(
+            doc(db, COLLECTIONS.users, u.id),
+            sanitizeUserForFirestore({
+              ...u,
+              linked_student_id: '',
+            })
+          );
+        });
+      await batch.commit();
       setCheckedIds((prev) => prev.filter((id) => id !== st.id));
-      setTransferNotice(`Data murid "${st.nama_lengkap}" berhasil dihapus.`);
+      setTransferNotice(`Data murid "${st.nama_lengkap}" berhasil dihapus dan tautan akun dibersihkan.`);
     } catch (err) {
       handleFirestoreError(err, OperationType.DELETE, `${COLLECTIONS.students}/${st.id}`);
     }
@@ -315,7 +391,21 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setTransferError('');
     setTransferNotice('');
     try {
-      await Promise.all(targets.map((s) => deleteDoc(doc(db, COLLECTIONS.students, s.id))));
+      const targetIdSet = new Set(targets.map((s) => s.id));
+      const batch = writeBatch(db);
+      targets.forEach((s) => batch.delete(doc(db, COLLECTIONS.students, s.id)));
+      users
+        .filter((u) => Boolean(u.linked_student_id) && targetIdSet.has(u.linked_student_id!))
+        .forEach((u) => {
+          batch.set(
+            doc(db, COLLECTIONS.users, u.id),
+            sanitizeUserForFirestore({
+              ...u,
+              linked_student_id: '',
+            })
+          );
+        });
+      await batch.commit();
       setCheckedIds([]);
       setTransferNotice(`${targets.length} data murid terpilih berhasil dihapus.`);
     } catch (err) {
@@ -452,6 +542,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
   const handleSaveBiodata = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isOrangTua || (!isStaff && !isSiswa)) {
+      setAiError('Mode pantau Orang Tua bersifat baca saja. Hubungi Guru Wali untuk perubahan data.');
+      return;
+    }
     if (isReadOnlyForUser) {
       setAiError('Data Anda sudah dikunci. Hubungi Guru Wali atau Admin untuk membuka kunci.');
       return;
@@ -520,13 +614,19 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         updated_at: now,
       };
 
-      await setDoc(doc(db, COLLECTIONS.students, targetId), sanitizeStudentForFirestore(payload));
+      const sanitizedStudent = sanitizeStudentForFirestore(payload);
+      await setDoc(doc(db, COLLECTIONS.students, targetId), sanitizedStudent);
+      await syncStudentRelatedRecords(sanitizedStudent, selectedStudent?.nama_lengkap);
 
-      if (currentUser && isSiswa && (currentUser.linked_student_id !== targetId || currentUser.nama !== payload.nama_lengkap)) {
-        await updateDoc(doc(db, COLLECTIONS.users, currentUser.id), {
-          linked_student_id: targetId,
-          nama: payload.nama_lengkap,
-        });
+      if (currentUser && isSiswa && (currentUser.linked_student_id !== targetId || currentUser.nama !== sanitizedStudent.nama_lengkap)) {
+        await setDoc(
+          doc(db, COLLECTIONS.users, currentUser.id),
+          sanitizeUserForFirestore({
+            ...currentUser,
+            linked_student_id: targetId,
+            nama: sanitizedStudent.nama_lengkap,
+          })
+        );
       }
 
       setSelectedId(targetId);
@@ -599,22 +699,20 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       const shouldAutoLock = !isStaff;
       const normalizedFoto =
         normalizeExternalImageUrl(mandiriDraft.foto_url) || mandiriDraft.foto_url.trim();
-      await updateDoc(doc(db, COLLECTIONS.students, selectedStudent.id), {
+      const nextPayload = sanitizeStudentForFirestore({
+        ...selectedStudent,
         foto_url: normalizedFoto,
         deskripsi_diri: mandiriDraft.deskripsi_diri,
         rencana_lulus: mandiriDraft.rencana_lulus,
         prodi_pilihan: mandiriDraft.prodi_pilihan,
         langkah_pencapaian: mandiriDraft.langkah_pencapaian,
         catatan_khusus: mandiriDraft.catatan_khusus,
-        ...(shouldAutoLock
-          ? {
-              data_locked: true,
-              data_locked_at: now,
-              data_locked_by: actorLabel,
-            }
-          : {}),
+        data_locked: shouldAutoLock ? true : Boolean(selectedStudent.data_locked),
+        data_locked_at: shouldAutoLock ? now : selectedStudent.data_locked_at || '',
+        data_locked_by: shouldAutoLock ? actorLabel : selectedStudent.data_locked_by || '',
         updated_at: now,
       });
+      await setDoc(doc(db, COLLECTIONS.students, selectedStudent.id), nextPayload);
       setInlineToast(
         shouldAutoLock
           ? 'Panel Isian Mandiri (Lampiran A) berhasil disimpan dan dikunci otomatis.'
@@ -639,17 +737,15 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     try {
       const now = new Date().toISOString();
       const shouldAutoLock = !isStaff;
-      await updateDoc(doc(db, COLLECTIONS.students, selectedStudent.id), {
+      const nextPayload = sanitizeStudentForFirestore({
+        ...selectedStudent,
         bk_detail: bkDraft,
-        ...(shouldAutoLock
-          ? {
-              data_locked: true,
-              data_locked_at: now,
-              data_locked_by: actorLabel,
-            }
-          : {}),
+        data_locked: shouldAutoLock ? true : Boolean(selectedStudent.data_locked),
+        data_locked_at: shouldAutoLock ? now : selectedStudent.data_locked_at || '',
+        data_locked_by: shouldAutoLock ? actorLabel : selectedStudent.data_locked_by || '',
         updated_at: now,
       });
+      await setDoc(doc(db, COLLECTIONS.students, selectedStudent.id), nextPayload);
       setInlineToast(
         shouldAutoLock
           ? 'Formulir Data Detail Peserta Didik (Layanan BK) berhasil disimpan dan dikunci otomatis.'
@@ -770,8 +866,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         />
       </div>
 
-      {/* Student List: Grid vs Detail Table (Staff) OR Empty Student Self-Profile Creator */}
-      {!isStaff && visibleStudents.length === 0 ? (
+      {/* Student List: Grid vs Detail Table (Staff) OR Empty Student Self-Profile Creator (Siswa) / Info Card (Orang Tua) */}
+      {isSiswa && visibleStudents.length === 0 ? (
         <form
           onSubmit={handleSaveBiodata}
           className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-5"
@@ -818,6 +914,16 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             </button>
           </div>
         </form>
+      ) : isOrangTua && visibleStudents.length === 0 ? (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center space-y-2">
+          <UserCircle2 className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-2" />
+          <p className="text-sm font-bold text-slate-800 dark:text-slate-200">
+            Akun Orang Tua Belum Tertaut ke Profil Murid
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
+            Silakan hubungi Guru Wali atau Admin BK sekolah untuk menautkan akun Anda dengan profil putra/putri Anda di menu Manajemen Akun.
+          </p>
+        </div>
       ) : visibleStudents.length === 0 ? (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-10 text-center">
           <UserCircle2 className="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3" />
@@ -1277,7 +1383,17 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             </div>
           </div>
 
-          {isSelectedLocked && (
+          {isOrangTua ? (
+            <div className="flex items-start gap-3 px-4 py-3 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800">
+              <UserCircle2 className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+              <div className="text-xs text-blue-900 dark:text-blue-200">
+                <p className="font-bold">Mode Pantau Orang Tua / Wali Murid (Baca Saja)</p>
+                <p className="text-blue-800 dark:text-blue-300 mt-0.5">
+                  Anda dapat memantau seluruh biodata, rencana lulus, dan informasi layanan BK putra/putri Anda. Untuk pembaruan data, silakan hubungi Guru Wali atau gunakan menu Konsultasi Guru Wali.
+                </p>
+              </div>
+            </div>
+          ) : isSelectedLocked ? (
             <div className="flex items-start gap-3 px-4 py-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800">
               <Lock className="w-4 h-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
               <div className="text-xs text-amber-900 dark:text-amber-200">
@@ -1293,7 +1409,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 </p>
               </div>
             </div>
-          )}
+          ) : null}
 
           {inlineToast && (
             <div className="px-4 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-xs font-medium text-emerald-700 dark:text-emerald-300">
@@ -1390,7 +1506,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-semibold">
                     <Lock className="w-3.5 h-3.5" />
-                    <span>Data Terkunci — Hubungi Guru Wali / Admin untuk Buka Kunci</span>
+                    <span>
+                      {isOrangTua
+                        ? 'Mode Pantau Orang Tua (Baca Saja)'
+                        : 'Data Terkunci — Hubungi Guru Wali / Admin untuk Buka Kunci'}
+                    </span>
                   </span>
                 )}
               </div>
@@ -1548,7 +1668,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     ) : (
                       <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-semibold">
                         <Lock className="w-3.5 h-3.5" />
-                        <span>Data Terkunci — Hubungi Guru Wali / Admin untuk Buka Kunci</span>
+                        <span>
+                          {isOrangTua
+                            ? 'Mode Pantau Orang Tua (Baca Saja)'
+                            : 'Data Terkunci — Hubungi Guru Wali / Admin untuk Buka Kunci'}
+                        </span>
                       </span>
                     )}
                   </div>
@@ -1692,7 +1816,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 ) : (
                   <span className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300 text-xs font-semibold">
                     <Lock className="w-3.5 h-3.5" />
-                    <span>Data Terkunci — Hubungi Guru Wali / Admin untuk Buka Kunci</span>
+                    <span>
+                      {isOrangTua
+                        ? 'Mode Pantau Orang Tua (Baca Saja)'
+                        : 'Data Terkunci — Hubungi Guru Wali / Admin untuk Buka Kunci'}
+                    </span>
                   </span>
                 )}
               </div>

@@ -11,6 +11,10 @@
     font-size: 14.5px;
   }
 
+  .font-editorial {
+    font-family: 'Playfair Display', 'Noto Serif', Georgia, serif;
+  }
+
   .font-mono-tabular {
     font-family: 'JetBrains Mono', monospace;
     font-variant-numeric: tabular-nums;
@@ -21,35 +25,33 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Soft Neumorphic Glass UI Utilities for Login */
+/* Soft Lavender Editorial Surfaces */
 .login-bg-light {
-  background: linear-gradient(135deg, #eef4ff 0%, #dbe6fa 55%, #e6eefc 100%);
+  background: linear-gradient(180deg, #f5f2fe 0%, #ffffff 55%, #f7f5fd 100%);
 }
 
 .login-bg-dark {
-  background: linear-gradient(135deg, #0b1120 0%, #111c36 55%, #0f172a 100%);
+  background: linear-gradient(180deg, #0d0b1a 0%, #111024 55%, #0b0a16 100%);
 }
 
 .neumorphic-glass-light {
-  background: rgba(255, 255, 255, 0.78);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
+  background: rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   box-shadow:
-    16px 16px 36px rgba(163, 184, 218, 0.42),
-    -14px -14px 32px rgba(255, 255, 255, 0.9),
-    inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  border: 1px solid rgba(255, 255, 255, 0.75);
+    0 20px 45px rgba(91, 60, 232, 0.1),
+    0 4px 12px rgba(20, 20, 43, 0.04);
+  border: 1px solid rgba(226, 220, 248, 0.95);
 }
 
 .neumorphic-glass-dark {
-  background: rgba(15, 23, 42, 0.8);
-  backdrop-filter: blur(22px);
-  -webkit-backdrop-filter: blur(22px);
+  background: rgba(19, 17, 36, 0.92);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   box-shadow:
-    16px 16px 38px rgba(2, 6, 23, 0.7),
-    -8px -8px 24px rgba(51, 65, 85, 0.16),
-    inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(148, 163, 184, 0.16);
+    0 20px 45px rgba(2, 6, 23, 0.65),
+    inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(139, 92, 246, 0.22);
 }
 
 /* F4 Paper Print Styles (215mm x 330mm Portrait & 330mm x 215mm Landscape) */
