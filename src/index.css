@@ -118,6 +118,19 @@
     zoom: 1 !important;
   }
 
+  .f4-page,
+  .f4-page * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  .cover-el-draggable {
+    outline: none !important;
+    box-shadow: none !important;
+    border-color: transparent !important;
+    --tw-ring-shadow: 0 0 #0000 !important;
+  }
+
   .f4-page {
     page: f4-portrait;
     width: 215mm !important;

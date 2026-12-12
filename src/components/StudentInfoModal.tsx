@@ -45,14 +45,9 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
   const [infoTab, setInfoTab] = useState<InfoSectionTab>('ringkasan');
 
   useEffect(() => {
-    if (!student) return;
+    if (!student?.id) return;
     setInfoTab('ringkasan');
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [student, onClose]);
+  }, [student?.id]);
 
   if (!student) return null;
 
@@ -104,7 +99,6 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
   return (
     <div
       className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
-      onClick={onClose}
       role="dialog"
       aria-modal="true"
       aria-label={`Informasi Siswa ${student.nama_lengkap}`}

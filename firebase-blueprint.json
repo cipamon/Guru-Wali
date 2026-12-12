@@ -5,7 +5,7 @@
       "description": "Akun pengguna sistem WaliConnect Pro (Guru Wali, Orang Tua, Siswa, Admin BK)",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
         "nama": { "type": "string", "minLength": 1, "maxLength": 160 },
         "nip": { "type": "string", "minLength": 1, "maxLength": 64 },
         "role": { "type": "string", "enum": ["Guru Wali", "Orang Tua", "Siswa", "Admin"] },
@@ -13,6 +13,7 @@
         "linked_student_id": { "type": "string", "maxLength": 128 },
         "jabatan": { "type": "string", "maxLength": 160 },
         "foto_url": { "type": "string", "maxLength": 600000 },
+        "ttd_url": { "type": "string", "maxLength": 260000 },
         "created_at": { "type": "string", "maxLength": 64 }
       },
       "required": ["nama", "nip", "role", "password"]
@@ -22,7 +23,7 @@
       "description": "Profil lengkap murid dampingan (Lampiran A, Formulir BK Bagian A-F, Presensi 9 sesi, Evaluasi 5 Aspek)",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
         "nama_lengkap": { "type": "string", "minLength": 1, "maxLength": 160 },
         "nama_panggilan": { "type": "string", "maxLength": 120 },
         "jenis_kelamin": { "type": "string", "enum": ["L", "P"] },
@@ -71,7 +72,7 @@
       "description": "Catatan jurnal pertemuan perwalian (Lampiran C) beserta status tindak lanjut dan dokumentasi foto",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
         "student_id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "student_name": { "type": "string", "maxLength": 160 },
         "tanggal": { "type": "string", "minLength": 1, "maxLength": 32 },
@@ -93,7 +94,7 @@
       "description": "Pesan komunikasi dua arah antar-akun maupun per murid beserta lampiran foto",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
         "channel_type": { "type": "string", "enum": ["account", "student"] },
         "target_id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "sender_id": { "type": "string", "minLength": 1, "maxLength": 128 },
@@ -110,7 +111,7 @@
       "description": "Agenda dan pengumuman sekolah beserta poster dokumentasi",
       "type": "object",
       "properties": {
-        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "id": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_.\\-]+$" },
         "judul": { "type": "string", "minLength": 1, "maxLength": 240 },
         "isi": { "type": "string", "minLength": 1, "maxLength": 4000 },
         "tanggal": { "type": "string", "minLength": 1, "maxLength": 32 },
@@ -133,6 +134,13 @@
         "kota_cetak": { "type": "string", "maxLength": 100 },
         "tanggal_cetak_mode": { "type": "string", "enum": ["auto", "manual"] },
         "ttd_kanan_mode": { "type": "string", "enum": ["auto_user", "manual"] },
+        "ttd_kepsek_url": { "type": "string", "maxLength": 260000 },
+        "ttd_guru_url": { "type": "string", "maxLength": 260000 },
+        "stempel_kepsek_url": { "type": "string", "maxLength": 260000 },
+        "ttd_show_images": { "type": "boolean" },
+        "ttd_show_kepsek": { "type": "boolean" },
+        "ttd_show_guru": { "type": "boolean" },
+        "ttd_show_stempel": { "type": "boolean" },
         "logo_kiri": { "type": "string", "maxLength": 600000 },
         "logo_kanan": { "type": "string", "maxLength": 600000 },
         "logo_kiri_size": { "type": "number" },
@@ -146,6 +154,9 @@
         "ttd_align": { "type": "string", "enum": ["left", "center", "right", "justify"] },
         "ttd_left_rows": { "type": "array" },
         "ttd_right_rows": { "type": "array" },
+        "ttd_kepsek_transform": { "type": "object" },
+        "ttd_guru_transform": { "type": "object" },
+        "stempel_kepsek_transform": { "type": "object" },
         "nama_sekolah": { "type": "string", "maxLength": 200 },
         "nama_guru_wali": { "type": "string", "maxLength": 160 },
         "nip_guru_wali": { "type": "string", "maxLength": 64 },
@@ -153,7 +164,8 @@
         "nip_kepsek": { "type": "string", "maxLength": 64 },
         "orientations": { "type": "object" },
         "doc_font": { "type": "string", "maxLength": 40 },
-        "ttd_landscape": { "type": "object" }
+        "ttd_landscape": { "type": "object" },
+        "cover_config": { "type": "object" }
       }
     },
     "WcAppConfig": {

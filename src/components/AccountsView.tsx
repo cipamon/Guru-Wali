@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   Sparkles,
+  Upload,
 } from 'lucide-react';
 import { doc, setDoc, writeBatch } from 'firebase/firestore';
 import {
@@ -18,7 +19,6 @@ import {
   db,
   handleFirestoreError,
   OperationType,
-  sanitizeStudentForFirestore,
   sanitizeUserForFirestore,
 } from '../lib/firebase';
 import {
@@ -29,7 +29,7 @@ import {
   importRecordsFromFile,
   triggerTablePrint,
 } from '../lib/docExportImport';
-import { normalizeExternalImageUrl } from '../lib/imageUtils';
+import { compressSignatureFile, normalizeExternalImageUrl } from '../lib/imageUtils';
 import { PerwalianAssignmentPanel } from './PerwalianAssignmentPanel';
 import { DataActionsBar } from './DataActionsBar';
 import { ProfilePhotoPicker } from './ProfilePhotoPicker';
@@ -275,6 +275,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         (isAdmin || !anyPerwalianConfigured || scopedStudentIds.has(editingUser.linked_student_id))
           ? editingUser.linked_student_id
           : '';
+      const normalizedEditTtd = (editingUser.ttd_url || '').trim()
+        ? normalizeExternalImageUrl(editingUser.ttd_url) || (editingUser.ttd_url || '').trim()
+        : '';
       const payload = sanitizeUserForFirestore({
         id: editingUser.id,
         nama: cleanNama,
@@ -283,6 +286,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         password: editingUser.password.trim() || '123',
         jabatan: (editingUser.jabatan?.trim() || nextRole).slice(0, 160),
         ...(normalizedEditFoto ? { foto_url: normalizedEditFoto } : {}),
+        ...(isNextStaff && normalizedEditTtd ? { ttd_url: normalizedEditTtd } : {}),
         ...(validEditStudentId ? { linked_student_id: validEditStudentId } : {}),
         ...(editingUser.created_at ? { created_at: editingUser.created_at } : {}),
       });
@@ -296,26 +300,19 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         const assignedStudents = students.filter((s) => s.guru_wali_id === editingUser.id);
         if (!isNextStaff) {
           assignedStudents.forEach((st) => {
-            batch.set(
-              doc(db, COLLECTIONS.students, st.id),
-              sanitizeStudentForFirestore({
-                ...st,
-                guru_wali_id: '',
-                guru_wali_nama: '',
-                updated_at: now,
-              })
-            );
+            batch.update(doc(db, COLLECTIONS.students, st.id), {
+              guru_wali_id: '',
+              guru_wali_nama: '',
+              updated_at: now,
+            });
           });
         } else if (prevUser && payload.nama !== prevUser.nama) {
           assignedStudents.forEach((st) => {
-            batch.set(
-              doc(db, COLLECTIONS.students, st.id),
-              sanitizeStudentForFirestore({
-                ...st,
-                guru_wali_nama: payload.nama,
-                updated_at: now,
-              })
-            );
+            batch.update(doc(db, COLLECTIONS.students, st.id), {
+              guru_wali_id: editingUser.id.slice(0, 128),
+              guru_wali_nama: payload.nama.slice(0, 160),
+              updated_at: now,
+            });
           });
         }
       }
@@ -366,15 +363,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         students
           .filter((s) => s.guru_wali_id === userId)
           .forEach((st) => {
-            batch.set(
-              doc(db, COLLECTIONS.students, st.id),
-              sanitizeStudentForFirestore({
-                ...st,
-                guru_wali_id: '',
-                guru_wali_nama: '',
-                updated_at: now,
-              })
-            );
+            batch.update(doc(db, COLLECTIONS.students, st.id), {
+              guru_wali_id: '',
+              guru_wali_nama: '',
+              updated_at: now,
+            });
           });
       }
       await batch.commit();
@@ -397,15 +390,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       students
         .filter((s) => s.guru_wali_id === userId)
         .forEach((st) => {
-          batch.set(
-            doc(db, COLLECTIONS.students, st.id),
-            sanitizeStudentForFirestore({
-              ...st,
-              guru_wali_id: '',
-              guru_wali_nama: '',
-              updated_at: now,
-            })
-          );
+          batch.update(doc(db, COLLECTIONS.students, st.id), {
+            guru_wali_id: '',
+            guru_wali_nama: '',
+            updated_at: now,
+          });
         });
       await batch.commit();
       setCheckedIds((prev) => prev.filter((item) => item !== userId));
@@ -435,15 +424,11 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       students
         .filter((s) => (s.guru_wali_id ? deletableSet.has(s.guru_wali_id) : false))
         .forEach((st) => {
-          batch.set(
-            doc(db, COLLECTIONS.students, st.id),
-            sanitizeStudentForFirestore({
-              ...st,
-              guru_wali_id: '',
-              guru_wali_nama: '',
-              updated_at: now,
-            })
-          );
+          batch.update(doc(db, COLLECTIONS.students, st.id), {
+            guru_wali_id: '',
+            guru_wali_nama: '',
+            updated_at: now,
+          });
         });
       await batch.commit();
       setNotice(`${deletableUsers.length} akun pengguna berhasil dihapus.`);
@@ -1013,8 +998,15 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
       {/* Modal Edit Akun */}
       {editingUser && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg shadow-xl my-auto">
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg shadow-xl my-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
               <h3 className="text-base font-bold text-slate-900 dark:text-white">
                 Edit Akun Pengguna
@@ -1108,6 +1100,66 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                 />
               </div>
+
+              {(editingUser.role === 'Guru Wali' || editingUser.role === 'Admin') && (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Gambar Tanda Tangan (Cetak Laporan)
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <label className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800">
+                        <Upload className="w-3 h-3" />
+                        <span>Upload TTD</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) return;
+                            try {
+                              const compressed = await compressSignatureFile(f);
+                              setEditingUser((prev) =>
+                                prev ? { ...prev, ttd_url: compressed } : prev
+                              );
+                            } catch (err) {
+                              setEditError(
+                                err instanceof Error
+                                  ? err.message
+                                  : 'Gagal memproses gambar tanda tangan.'
+                              );
+                            }
+                            e.target.value = '';
+                          }}
+                        />
+                      </label>
+                      {editingUser.ttd_url && (
+                        <button
+                          type="button"
+                          onClick={() => setEditingUser({ ...editingUser, ttd_url: '' })}
+                          className="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Hapus
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {editingUser.ttd_url ? (
+                    <div className="h-14 rounded-lg bg-white border border-slate-200 flex items-center justify-center p-1.5">
+                      <img
+                        src={editingUser.ttd_url}
+                        alt={`TTD ${editingUser.nama}`}
+                        className="max-h-full max-w-full object-contain"
+                      />
+                    </div>
+                  ) : (
+                    <p className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      Unggah gambar tanda tangan PNG transparan atau foto tanda tangan di kertas putih.
+                    </p>
+                  )}
+                </div>
+              )}
 
               {editingUser.role !== 'Guru Wali' && editingUser.role !== 'Admin' && (
                 <div>

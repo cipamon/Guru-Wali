@@ -206,7 +206,12 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   }, [selectedStudent?.id, selectedStudent?.updated_at, currentUser?.id, role]);
 
   const openNewModal = () => {
-    setEditingStudent(createEmptyStudent(`std-${Date.now()}`));
+    const fresh = createEmptyStudent(`std-${Date.now()}`);
+    if (role === 'Guru Wali' && currentUser) {
+      fresh.guru_wali_id = currentUser.id;
+      fresh.guru_wali_nama = currentUser.nama;
+    }
+    setEditingStudent(fresh);
     setAiError('');
     setModalOpen(true);
   };
@@ -317,10 +322,21 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       const matchedGuru = editingStudent.guru_wali_id
         ? users.find((u) => u.id === editingStudent.guru_wali_id)
         : undefined;
+      const defaultGuruId =
+        !prevStudent && role === 'Guru Wali' && currentUser && !editingStudent.guru_wali_id
+          ? currentUser.id
+          : editingStudent.guru_wali_id || '';
+      const defaultGuruNama =
+        !prevStudent && role === 'Guru Wali' && currentUser && !editingStudent.guru_wali_id
+          ? currentUser.nama
+          : matchedGuru
+            ? matchedGuru.nama
+            : editingStudent.guru_wali_nama;
       const nextLocked = isStaff ? Boolean(editingStudent.data_locked) : true;
       const payload: WcStudent = sanitizeStudentForFirestore({
         ...editingStudent,
-        guru_wali_nama: matchedGuru ? matchedGuru.nama : editingStudent.guru_wali_nama,
+        guru_wali_id: defaultGuruId,
+        guru_wali_nama: defaultGuruNama,
         foto_url: normalizedFoto,
         ttl: composedTtl,
         perwalian_induk: ind,
@@ -334,7 +350,8 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       setSelectedId(payload.id);
       setModalOpen(false);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.students}/${editingStudent.id}`);
+      console.error('Gagal menyimpan profil murid:', err);
+      setAiError(err instanceof Error ? err.message : 'Gagal menyimpan data murid ke database.');
     } finally {
       setSavingModal(false);
     }
@@ -477,14 +494,38 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setTransferNotice('');
     try {
       const parsed = await importStudentsFromFile(file);
-      await Promise.all(
-        parsed.map((st) =>
-          setDoc(doc(db, COLLECTIONS.students, st.id), sanitizeStudentForFirestore(st))
-        )
-      );
-      setSelectedId(parsed[0].id);
+      const prepared = parsed.map((st) => {
+        const matchedByName = st.guru_wali_nama?.trim()
+          ? guruWaliUsers.find(
+              (g) => g.nama.trim().toLowerCase() === st.guru_wali_nama!.trim().toLowerCase()
+            )
+          : undefined;
+        const nextGuruId =
+          matchedByName?.id ||
+          st.guru_wali_id ||
+          (role === 'Guru Wali' && currentUser ? currentUser.id : '');
+        const nextGuruNama =
+          matchedByName?.nama ||
+          st.guru_wali_nama ||
+          (role === 'Guru Wali' && currentUser ? currentUser.nama : '');
+        return sanitizeStudentForFirestore({
+          ...st,
+          guru_wali_id: nextGuruId,
+          guru_wali_nama: nextGuruNama,
+        });
+      });
+
+      for (let i = 0; i < prepared.length; i += 400) {
+        const chunk = prepared.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((st) => {
+          batch.set(doc(db, COLLECTIONS.students, st.id), st);
+        });
+        await batch.commit();
+      }
+      setSelectedId(prepared[0].id);
       setTransferNotice(
-        `Berhasil mengimpor ${parsed.length} data murid dari "${file.name}" ke database.`
+        `Berhasil mengimpor ${prepared.length} data murid dari "${file.name}" ke database.`
       );
     } catch (err) {
       setTransferError(err instanceof Error ? err.message : 'Gagal mengimpor file data murid.');
@@ -585,6 +626,14 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
       const payload: WcStudent = {
         ...biodataDraft,
         id: targetId,
+        guru_wali_id:
+          !selectedStudent && role === 'Guru Wali' && currentUser && !biodataDraft.guru_wali_id
+            ? currentUser.id
+            : biodataDraft.guru_wali_id || '',
+        guru_wali_nama:
+          !selectedStudent && role === 'Guru Wali' && currentUser && !biodataDraft.guru_wali_id
+            ? currentUser.nama
+            : biodataDraft.guru_wali_nama || '',
         foto_url: normalizedFoto,
         ttl: composedTtl,
         deskripsi_diri: mergedDeskripsi,
@@ -1832,8 +1881,15 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
       {/* Modal Full Form Lampiran A */}
       {modalOpen && editingStudent && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto">
-          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-xl">
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-4xl max-h-[90vh] flex flex-col shadow-xl"
+            onClick={(e) => e.stopPropagation()}
+          >
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
               <div>
                 <h3 className="text-base font-bold text-slate-900 dark:text-white">

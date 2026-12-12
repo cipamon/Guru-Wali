@@ -27,14 +27,18 @@ import {
 import {
   createEmptyPerwalianInduk,
   createEmptyStudent,
+  resolveCoverDetails,
   resolveStudentInduk,
 } from './firebase';
 import type {
+  CoverElementKey,
+  CoverElementTransform,
   EvaluasiPeriode,
   KopLine,
   PaperOrientation,
   PrintDocumentType,
   SheetKey,
+  SignatureImageTransform,
   SignatureRow,
   SignatureSettings,
   WcLog,
@@ -61,7 +65,15 @@ export function getSignatureForOrientation(
   orientation: PaperOrientation
 ): SignatureSettings {
   if (orientation === 'landscape' && config.ttd_landscape) {
-    return config.ttd_landscape;
+    return {
+      ...config.ttd_landscape,
+      ttd_kepsek_transform:
+        config.ttd_landscape.ttd_kepsek_transform ?? config.ttd_kepsek_transform,
+      ttd_guru_transform:
+        config.ttd_landscape.ttd_guru_transform ?? config.ttd_guru_transform,
+      stempel_kepsek_transform:
+        config.ttd_landscape.stempel_kepsek_transform ?? config.stempel_kepsek_transform,
+    };
   }
   return {
     ttd_layout: config.ttd_layout,
@@ -72,6 +84,9 @@ export function getSignatureForOrientation(
     ttd_align: config.ttd_align ?? 'left',
     ttd_left_rows: config.ttd_left_rows || [],
     ttd_right_rows: config.ttd_right_rows || [],
+    ttd_kepsek_transform: config.ttd_kepsek_transform,
+    ttd_guru_transform: config.ttd_guru_transform,
+    stempel_kepsek_transform: config.stempel_kepsek_transform,
   };
 }
 
@@ -996,6 +1011,14 @@ export interface PrintTask {
   scopedStudentOnly?: boolean;
 }
 
+export interface PrintExportGuruBundle {
+  currentUser?: WcUser | null;
+  students: WcStudent[];
+  selectedStudents?: WcStudent[];
+  activeStudent?: WcStudent | null;
+  logs: WcLog[];
+}
+
 export interface PrintExportContext {
   config: WcPrintConfig;
   selectedDoc: PrintDocumentType;
@@ -1006,6 +1029,7 @@ export interface PrintExportContext {
   logs: WcLog[];
   lampiranBPeriode: EvaluasiPeriode | 'semua';
   currentUser?: WcUser | null;
+  guruBundles?: PrintExportGuruBundle[];
 }
 
 const SHEET_ORDER: SheetKey[] = [
@@ -1041,6 +1065,16 @@ export function buildPrintTasks(
       }));
     }
     return [{ sheet: selectedDoc, student: fallbackStudent }];
+  }
+
+  if (targetStudents.length === 0) {
+    return SHEET_ORDER.filter(
+      (sheet) => sheet !== 'lampiran_a' && sheet !== 'lampiran_b' && sheet !== 'lampiran_e'
+    ).map((sheet) => ({
+      sheet,
+      student: null,
+      studentIndex: 0,
+    }));
   }
 
   if (targetStudents.length <= 1) {
@@ -1089,6 +1123,155 @@ function getSheetOri(config: WcPrintConfig, sheet: SheetKey): PaperOrientation {
 function resolvePdfFontName(docFont?: string): 'times' | 'helvetica' {
   if (docFont === 'times' || docFont === 'serif' || docFont === 'georgia') return 'times';
   return 'helvetica';
+}
+
+function hexToRgb(hex: string, fallback: [number, number, number] = [15, 23, 42]): [number, number, number] {
+  const clean = (hex || '').trim().replace(/^#/, '');
+  if (clean.length === 3) {
+    const r = parseInt(clean[0] + clean[0], 16);
+    const g = parseInt(clean[1] + clean[1], 16);
+    const b = parseInt(clean[2] + clean[2], 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+  }
+  if (clean.length >= 6) {
+    const r = parseInt(clean.slice(0, 2), 16);
+    const g = parseInt(clean.slice(2, 4), 16);
+    const b = parseInt(clean.slice(4, 6), 16);
+    if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) return [r, g, b];
+  }
+  return fallback;
+}
+
+function getCoverElPdfTransform(
+  elements: Partial<Record<CoverElementKey, CoverElementTransform>> | undefined,
+  key: CoverElementKey
+): { dx: number; dy: number; scale: number; rotate: number } {
+  const raw = elements?.[key];
+  const pxToMm = 0.264583;
+  return {
+    dx: Number.isFinite(raw?.x) ? Number(raw?.x) * pxToMm : 0,
+    dy: Number.isFinite(raw?.y) ? Number(raw?.y) * pxToMm : 0,
+    scale: Number.isFinite(raw?.scale) ? Math.max(0.15, Math.min(4.0, Number(raw?.scale))) : 1,
+    rotate: Number.isFinite(raw?.rotate) ? Number(raw?.rotate) : 0,
+  };
+}
+
+function rotatePointAround(
+  x: number,
+  y: number,
+  cx: number,
+  cy: number,
+  deg: number
+): [number, number] {
+  if (!deg) return [x, y];
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const rx = x - cx;
+  const ry = y - cy;
+  return [cx + rx * cos - ry * sin, cy + rx * sin + ry * cos];
+}
+
+function drawCoverOrnamentsPdf(
+  doc: jsPDF,
+  pageW: number,
+  pageH: number,
+  accentHex: string,
+  secondaryHex: string,
+  isLandscape: boolean,
+  leftT?: { dx: number; dy: number; scale: number; rotate: number },
+  rightT?: { dx: number; dy: number; scale: number; rotate: number }
+) {
+  const [ar, ag, ab] = hexToRgb(accentHex, [124, 34, 168]);
+  const [sr, sg, sb] = hexToRgb(secondaryHex, [250, 204, 21]);
+  const lDx = leftT?.dx ?? 0;
+  const lDy = leftT?.dy ?? 0;
+  const lScale = leftT?.scale ?? 1;
+  const lRot = leftT?.rotate ?? 0;
+  const lOriginX = lDx;
+  const lOriginY = pageH + lDy;
+  const rMain = (isLandscape ? 36 : 48) * lScale;
+  const ptL = (px: number, py: number) =>
+    rotatePointAround(px + lDx, py + lDy, lOriginX, lOriginY, lRot);
+
+  // Bottom-left filled quarter dome using polygon segments
+  const steps = 28;
+  doc.setFillColor(ar, ag, ab);
+  const pts: [number, number][] = [ptL(0, pageH)];
+  for (let i = 0; i <= steps; i++) {
+    const t = (Math.PI / 2) * (i / steps);
+    pts.push(ptL(Math.sin(t) * rMain, pageH - Math.cos(t) * rMain));
+  }
+  for (let i = 1; i < pts.length - 1; i++) {
+    doc.triangle(
+      pts[0][0],
+      pts[0][1],
+      pts[i][0],
+      pts[i][1],
+      pts[i + 1][0],
+      pts[i + 1][1],
+      'F'
+    );
+  }
+
+  // Golden inner curve arc
+  doc.setDrawColor(sr, sg, sb);
+  doc.setLineWidth(2.4 * lScale);
+  const rGold = rMain * 0.88;
+  for (let i = 0; i < steps; i++) {
+    const t0 = (Math.PI / 2) * (i / steps);
+    const t1 = (Math.PI / 2) * ((i + 1) / steps);
+    const [xA, yA] = ptL(Math.sin(t0) * rGold, pageH - Math.cos(t0) * rGold);
+    const [xB, yB] = ptL(Math.sin(t1) * rGold, pageH - Math.cos(t1) * rGold);
+    doc.line(xA, yA, xB, yB);
+  }
+
+  // Outer dashed golden arc
+  doc.setLineWidth(0.9 * lScale);
+  const rDash = rMain * 1.09;
+  for (let i = 0; i < steps; i += 2) {
+    const t0 = (Math.PI / 2) * (i / steps);
+    const t1 = (Math.PI / 2) * ((i + 1) / steps);
+    const [xA, yA] = ptL(Math.sin(t0) * rDash, pageH - Math.cos(t0) * rDash);
+    const [xB, yB] = ptL(Math.sin(t1) * rDash, pageH - Math.cos(t1) * rDash);
+    doc.line(xA, yA, xB, yB);
+  }
+
+  // Accent dot along outer ring
+  doc.setFillColor(ar, ag, ab);
+  const [dotX, dotY] = ptL(rMain * 0.96, pageH - rMain * 0.42);
+  doc.circle(dotX, dotY, 3.2 * lScale, 'F');
+
+  // Bottom-right diagonal geometric lines
+  const rDx = rightT?.dx ?? 0;
+  const rDy = rightT?.dy ?? 0;
+  const rScale = rightT?.scale ?? 1;
+  const rRot = rightT?.rotate ?? 0;
+  const rOriginX = pageW + rDx;
+  const rOriginY = pageH + rDy;
+  const rw = (isLandscape ? 58 : 76) * rScale;
+  const rh = (isLandscape ? 24 : 32) * rScale;
+  const x0 = pageW - rw;
+  const y0 = pageH - rh;
+  const ptR = (px: number, py: number) =>
+    rotatePointAround(px + rDx, py + rDy, rOriginX, rOriginY, rRot);
+
+  const lineSeg = (ax: number, ay: number, bx: number, by: number) => {
+    const [xA, yA] = ptR(ax, ay);
+    const [xB, yB] = ptR(bx, by);
+    doc.line(xA, yA, xB, yB);
+  };
+
+  doc.setDrawColor(ar, ag, ab);
+  doc.setLineWidth(1.0 * rScale);
+  lineSeg(x0 + rw * 0.14, pageH, x0 + rw * 0.44, y0 + rh * 0.36);
+  lineSeg(x0 + rw * 0.44, y0 + rh * 0.36, x0 + rw * 0.67, y0 + rh * 0.36);
+  lineSeg(x0 + rw * 0.67, y0 + rh * 0.36, x0 + rw * 0.85, y0);
+
+  doc.setLineWidth(0.7 * rScale);
+  lineSeg(x0 + rw * 0.35, pageH, x0 + rw * 0.55, y0 + rh * 0.6);
+  lineSeg(x0 + rw * 0.55, y0 + rh * 0.6, x0 + rw * 0.75, y0 + rh * 0.6);
+  lineSeg(x0 + rw * 0.75, y0 + rh * 0.6, pageW, y0 + rh * 0.1);
 }
 
 function clampExportLogoPx(val?: number): number {
@@ -1345,7 +1528,8 @@ function renderSignaturePdf(
   startY: number,
   pageW: number,
   pageH: number,
-  currentUser?: WcUser | null
+  currentUser?: WcUser | null,
+  imageMap?: Map<string, ExportImageAsset | null>
 ) {
   const { sig, leftRows, rightRows } = resolveSignatureColumns(config, orientation, currentUser);
   const pdfFont = resolvePdfFontName(config.doc_font);
@@ -1361,6 +1545,41 @@ function renderSignaturePdf(
   const rightShiftMm = (sig.ttd_right_offset_x || 0) * 0.26;
   const spacerMm = Math.max(8, (sig.ttd_spacer || 48) * 0.26);
 
+  const showMaster = config.ttd_show_images !== false;
+  const kepsekAsset =
+    showMaster && config.ttd_show_kepsek !== false && imageMap
+      ? getPreloadedImage(imageMap, config.ttd_kepsek_url)
+      : null;
+  const stempelAsset =
+    showMaster && config.ttd_show_stempel !== false && imageMap
+      ? getPreloadedImage(imageMap, config.stempel_kepsek_url)
+      : null;
+  const guruUrl = currentUser?.ttd_url || config.ttd_guru_url;
+  const guruAsset =
+    showMaster && config.ttd_show_guru !== false && imageMap
+      ? getPreloadedImage(imageMap, guruUrl)
+      : null;
+
+  const leftRole: 'kepsek' | 'guru' = sig.ttd_layout === 'guru_kepsek' ? 'guru' : 'kepsek';
+  const rightRole: 'kepsek' | 'guru' = sig.ttd_layout === 'guru_kepsek' ? 'kepsek' : 'guru';
+
+  const getSigTransformMm = (
+    role: 'kepsek' | 'guru' | 'stempel'
+  ): SignatureImageTransform => {
+    const raw =
+      role === 'kepsek'
+        ? sig.ttd_kepsek_transform
+        : role === 'stempel'
+          ? sig.stempel_kepsek_transform
+          : sig.ttd_guru_transform;
+    const defaultX = role === 'stempel' ? -28 : 0;
+    return {
+      x: raw?.x ?? defaultX,
+      y: raw?.y ?? 0,
+      scale: Math.min(4.5, Math.max(0.2, raw?.scale ?? 1)),
+    };
+  };
+
   const leftH = estimateSignatureColumnHeight(leftRows, spacerMm);
   const rightH = estimateSignatureColumnHeight(rightRows, spacerMm);
   const totalSigH =
@@ -1372,14 +1591,63 @@ function renderSignaturePdf(
     effectiveStartY = 18;
   }
 
-  const renderCol = (rows: SignatureRow[], baseX: number, y0: number) => {
+  const drawColSigImg = (
+    asset: ExportImageAsset,
+    tr: SignatureImageTransform,
+    baseX: number,
+    slotCenterY: number,
+    isStempel = false
+  ) => {
+    const maxW = (isStempel ? 24 : 36) * tr.scale;
+    const maxH =
+      (isStempel ? 24 : Math.max(11.5, Math.min(19.5, spacerMm + 2.5))) * tr.scale;
+    const fitted = fitDimensions(asset.width, asset.height, maxW, maxH);
+    const anchorHalfW = isStempel ? 12 : 18;
+    const anchorCenterX =
+      align === 'center'
+        ? baseX
+        : align === 'right'
+          ? baseX - anchorHalfW
+          : baseX + anchorHalfW;
+    const imgCenterX = anchorCenterX + (tr.x || 0) * 0.26;
+    const imgCenterY = slotCenterY + (tr.y || 0) * 0.26;
+    doc.addImage(
+      asset.dataUrl,
+      'PNG',
+      imgCenterX - fitted.w / 2,
+      imgCenterY - fitted.h / 2,
+      fitted.w,
+      fitted.h
+    );
+  };
+
+  const renderCol = (rows: SignatureRow[], baseX: number, y0: number, role: 'kepsek' | 'guru') => {
     let y = y0;
     const hasExplicit = rows.some((r) => r.spacerBefore !== undefined);
     const fallbackIdx = Math.max(1, rows.length - 2);
+    const asset = role === 'kepsek' ? kepsekAsset : guruAsset;
+    const tr = getSigTransformMm(role);
+    const stempelTr = getSigTransformMm('stempel');
+    let imgDrawn = false;
+    const drawColumnAssets = (centerY: number) => {
+      if (role === 'kepsek' && stempelAsset) {
+        drawColSigImg(stempelAsset, stempelTr, baseX, centerY, true);
+      }
+      if (asset) {
+        drawColSigImg(asset, tr, baseX, centerY, false);
+      }
+    };
     rows.forEach((r, idx) => {
       const applySpacer =
         r.spacerBefore !== undefined ? r.spacerBefore : !hasExplicit && idx === fallbackIdx;
-      if (applySpacer) y += spacerMm;
+      if (applySpacer) {
+        const spacerStartY = y;
+        y += spacerMm;
+        if (!imgDrawn && (asset || (role === 'kepsek' && stempelAsset))) {
+          imgDrawn = true;
+          drawColumnAssets(spacerStartY - 2 + spacerMm / 2);
+        }
+      }
       doc.setFont(pdfFont, r.bold ? 'bold' : 'normal');
       doc.setFontSize(10);
       doc.setTextColor(15, 23, 42);
@@ -1394,6 +1662,9 @@ function renderSignaturePdf(
       }
       y += 4.8;
     });
+    if (!imgDrawn && (asset || (role === 'kepsek' && stempelAsset))) {
+      drawColumnAssets(y + spacerMm / 2);
+    }
     return y;
   };
 
@@ -1417,44 +1688,105 @@ function renderSignaturePdf(
     rightShiftMm;
 
   if (sig.ttd_layout === 'stacked') {
-    const nextY = renderCol(leftRows, leftBaseX, effectiveStartY + 6);
-    renderCol(rightRows, leftBaseX, nextY + 6);
+    const nextY = renderCol(leftRows, leftBaseX, effectiveStartY + 6, leftRole);
+    renderCol(rightRows, leftBaseX, nextY + 6, rightRole);
   } else {
-    renderCol(leftRows, leftBaseX, effectiveStartY + 6);
-    renderCol(rightRows, rightBaseX, effectiveStartY + 6);
+    renderCol(leftRows, leftBaseX, effectiveStartY + 6, leftRole);
+    renderCol(rightRows, rightBaseX, effectiveStartY + 6, rightRole);
   }
 }
 
-export async function exportPrintDocToPdf(ctx: PrintExportContext) {
-  const fallbackSt = ctx.activeStudent ?? ctx.students[0] ?? null;
-  const targetStudents: WcStudent[] =
-    ctx.selectedStudents && ctx.selectedStudents.length > 0
-      ? ctx.selectedStudents
-      : fallbackSt
-        ? [fallbackSt]
-        : [];
-  const tasks = buildPrintTasks(
-    ctx.selectedDoc,
-    targetStudents,
-    fallbackSt,
-    ctx.multiStudentOrder ?? 'berkas_per_orang'
-  );
+function expandPrintBundleTasks(ctx: PrintExportContext): Array<{
+  bundleCtx: PrintExportContext;
+  task: PrintTask;
+}> {
+  const bundles: PrintExportGuruBundle[] =
+    ctx.guruBundles && ctx.guruBundles.length > 0
+      ? ctx.guruBundles
+      : [
+          {
+            currentUser: ctx.currentUser,
+            students: ctx.students,
+            selectedStudents: ctx.selectedStudents,
+            activeStudent: ctx.activeStudent,
+            logs: ctx.logs,
+          },
+        ];
 
-  const imageUrls: (string | undefined)[] = [ctx.config.logo_kiri, ctx.config.logo_kanan];
-  targetStudents.forEach((s) => imageUrls.push(s.foto_url));
-  if (fallbackSt?.foto_url) imageUrls.push(fallbackSt.foto_url);
-  ctx.logs.forEach((l) => {
-    if (l.foto_url) imageUrls.push(l.foto_url);
+  const entries: Array<{ bundleCtx: PrintExportContext; task: PrintTask }> = [];
+  bundles.forEach((b) => {
+    const fallbackSt = b.activeStudent ?? b.students[0] ?? null;
+    const targetStudents: WcStudent[] =
+      b.selectedStudents && b.selectedStudents.length > 0
+        ? b.selectedStudents
+        : b.students.length > 0
+          ? b.students
+          : [];
+    const tasks = buildPrintTasks(
+      ctx.selectedDoc,
+      targetStudents,
+      fallbackSt,
+      ctx.multiStudentOrder ?? 'berkas_per_orang'
+    );
+    const bundleCtx: PrintExportContext = {
+      ...ctx,
+      currentUser: b.currentUser,
+      students: b.students,
+      selectedStudents: targetStudents,
+      activeStudent: fallbackSt,
+      logs: b.logs,
+    };
+    tasks.forEach((task) => entries.push({ bundleCtx, task }));
+  });
+  return entries;
+}
+
+function buildExportFileSuffix(rootCtx: PrintExportContext): string {
+  if (rootCtx.guruBundles && rootCtx.guruBundles.length > 1) {
+    return `_${rootCtx.guruBundles.length}_Guru`;
+  }
+  const singleUser = rootCtx.guruBundles?.[0]?.currentUser ?? rootCtx.currentUser;
+  if (singleUser && singleUser.role === 'Guru Wali' && singleUser.nama.trim()) {
+    const safe = singleUser.nama
+      .trim()
+      .replace(/[^a-zA-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 32);
+    if (safe) return `_${safe}`;
+  }
+  return '';
+}
+
+export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
+  const entries = expandPrintBundleTasks(rootCtx);
+  if (entries.length === 0) {
+    throw new Error('Tidak ada halaman laporan yang dapat diekspor untuk pilihan guru/murid saat ini.');
+  }
+
+  const imageUrls: (string | undefined)[] = [
+    rootCtx.config.logo_kiri,
+    rootCtx.config.logo_kanan,
+    rootCtx.config.ttd_kepsek_url,
+    rootCtx.config.stempel_kepsek_url,
+    rootCtx.config.ttd_guru_url,
+  ];
+  entries.forEach(({ bundleCtx }) => {
+    if (bundleCtx.currentUser?.ttd_url) imageUrls.push(bundleCtx.currentUser.ttd_url);
+    bundleCtx.students.forEach((s) => imageUrls.push(s.foto_url));
+    bundleCtx.selectedStudents?.forEach((s) => imageUrls.push(s.foto_url));
+    bundleCtx.logs.forEach((l) => {
+      if (l.foto_url) imageUrls.push(l.foto_url);
+    });
   });
   const imageMap = await preloadExportImages(imageUrls);
 
-  const firstOri = getSheetOri(ctx.config, tasks[0]?.sheet ?? 'sampul');
+  const firstOri = getSheetOri(rootCtx.config, entries[0]?.task.sheet ?? 'sampul');
   const doc = new jsPDF({
     orientation: firstOri,
     unit: 'mm',
     format: [215, 330],
   });
-  const pdfFont = resolvePdfFontName(ctx.config.doc_font);
+  const pdfFont = resolvePdfFontName(rootCtx.config.doc_font);
   const gridHeadStyles = {
     fillColor: [241, 245, 249] as [number, number, number],
     textColor: 15,
@@ -1469,7 +1801,7 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
     textColor: [15, 23, 42] as [number, number, number],
   };
 
-  tasks.forEach(({ sheet, student: st, scopedStudentOnly }, pageIdx) => {
+  entries.forEach(({ bundleCtx: ctx, task: { sheet, student: st, scopedStudentOnly } }, pageIdx) => {
     const ori = getSheetOri(ctx.config, sheet);
     if (pageIdx > 0) {
       doc.addPage([215, 330], ori);
@@ -1482,67 +1814,302 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
 
     // Halaman Sampul TANPA Kop Surat
     if (sheet === 'sampul') {
-      doc.setTextColor(15, 23, 42);
-      doc.setFont(pdfFont, 'bold');
-      doc.setFontSize(11);
-      doc.text('DOKUMEN RESMI PENDAMPINGAN PERWALIAN SEKOLAH', pageW / 2, 42, {
-        align: 'center',
-      });
-      doc.setFontSize(22);
-      doc.text('BUKU JURNAL GURU WALI', pageW / 2, 56, { align: 'center' });
-      doc.setFont(pdfFont, 'normal');
-      doc.setFontSize(11);
-      doc.text(
-        'Berdasarkan Peraturan Menteri Pendidikan Dasar dan Menengah Nomor 11 Tahun 2025',
-        pageW / 2,
-        66,
-        { align: 'center' }
+      const { cover, yearText, badgeText, footerLines } = resolveCoverDetails(
+        ctx.config,
+        ctx.currentUser
       );
+      const isLandscape = ori === 'landscape';
+      const coverPdfFont = resolvePdfFontName(cover.font_family);
+      const [tr, tg, tb] = hexToRgb(cover.title_color, [15, 23, 42]);
+      const [ar, ag, ab] = hexToRgb(cover.accent_color, [124, 34, 168]);
+      const [pr, pg, pb] = hexToRgb(cover.badge_bg_color, [223, 199, 247]);
+      const [ptr, ptg, ptb] = hexToRgb(cover.badge_text_color, [15, 23, 42]);
 
-      const coverLogo = getPreloadedImage(imageMap, ctx.config.logo_kiri);
-      let tableStartY = 98;
-      if (coverLogo) {
-        const fitted = fitDimensions(coverLogo.width, coverLogo.height, 36, 36);
+      const leftLogo = getPreloadedImage(imageMap, ctx.config.logo_kiri);
+      const rightLogo = getPreloadedImage(imageMap, ctx.config.logo_kanan);
+      const showLeft = cover.show_logos && cover.logo_layout !== 'right_only' && Boolean(leftLogo);
+      const showRight = cover.show_logos && cover.logo_layout !== 'left_only' && Boolean(rightLogo);
+
+      const tLogos = getCoverElPdfTransform(cover.elements, 'logos');
+      const tTitle = getCoverElPdfTransform(cover.elements, 'title');
+      const tDivider = getCoverElPdfTransform(cover.elements, 'divider');
+      const tSub = getCoverElPdfTransform(cover.elements, 'subtitle');
+      const tBadge = getCoverElPdfTransform(cover.elements, 'badge');
+      const tMeta = getCoverElPdfTransform(cover.elements, 'student_meta');
+      const tFooter = getCoverElPdfTransform(cover.elements, 'footer');
+      const tOrnLeft = getCoverElPdfTransform(cover.elements, 'ornament_left');
+      const tOrnRight = getCoverElPdfTransform(cover.elements, 'ornament_right');
+
+      if (cover.style === 'classic_formal') {
+        doc.setTextColor(tr, tg, tb);
+        doc.setFont(coverPdfFont, 'bold');
+        doc.setFontSize(Math.round(11 * tSub.scale));
+        if (cover.subtitle_line1) {
+          doc.text(cover.subtitle_line1.toUpperCase(), pageW / 2 + tSub.dx, 36 + tSub.dy, {
+            align: 'center',
+          });
+        }
+        doc.setFontSize(Math.round(22 * tTitle.scale));
+        doc.text(
+          [cover.title_top, cover.title_main].filter(Boolean).join(' '),
+          pageW / 2 + tTitle.dx,
+          48 + tTitle.dy,
+          {
+            align: 'center',
+          }
+        );
+        doc.setFont(coverPdfFont, 'normal');
+        doc.setFontSize(11);
+        if (yearText) {
+          doc.text(yearText, pageW / 2 + tTitle.dx, 57 + tTitle.dy, { align: 'center' });
+        }
+
+        let tableStartY = 74;
+        const logoMm = Math.min(48, Math.max(12, cover.logo_size * 0.28 * tLogos.scale));
+        const gapMm = Math.max(4, cover.logo_gap * 0.26 * tLogos.scale);
+        if (showLeft && showRight && leftLogo && rightLogo) {
+          const totalW = logoMm * 2 + gapMm;
+          const startX = (pageW - totalW) / 2 + tLogos.dx;
+          const fL = fitDimensions(leftLogo.width, leftLogo.height, logoMm, logoMm);
+          const fR = fitDimensions(rightLogo.width, rightLogo.height, logoMm, logoMm);
+          doc.addImage(
+            leftLogo.dataUrl,
+            'PNG',
+            startX + (logoMm - fL.w) / 2,
+            66 + tLogos.dy + (logoMm - fL.h) / 2,
+            fL.w,
+            fL.h
+          );
+          doc.addImage(
+            rightLogo.dataUrl,
+            'PNG',
+            startX + logoMm + gapMm + (logoMm - fR.w) / 2,
+            66 + tLogos.dy + (logoMm - fR.h) / 2,
+            fR.w,
+            fR.h
+          );
+          tableStartY = 66 + logoMm + 12;
+        } else if ((showLeft && leftLogo) || (showRight && rightLogo)) {
+          const single = showLeft && leftLogo ? leftLogo : rightLogo!;
+          const fitted = fitDimensions(single.width, single.height, logoMm, logoMm);
+          doc.addImage(
+            single.dataUrl,
+            'PNG',
+            (pageW - fitted.w) / 2 + tLogos.dx,
+            66 + tLogos.dy + (logoMm - fitted.h) / 2,
+            fitted.w,
+            fitted.h
+          );
+          tableStartY = 66 + logoMm + 12;
+        }
+
+        autoTable(doc, {
+          startY: tableStartY + tMeta.dy,
+          margin: {
+            left: Math.max(12, pageW / 2 - 68 + tMeta.dx),
+            right: Math.max(12, pageW / 2 - 68 - tMeta.dx),
+          },
+          theme: 'grid',
+          body: [
+            ['Satuan Pendidikan', `: ${ctx.config.nama_sekolah}`],
+            ['Nama Guru Wali', `: ${badgeText || ctx.config.nama_guru_wali}`],
+            ['NIP / NUPTK', `: ${ctx.currentUser?.nip || ctx.config.nip_guru_wali}`],
+            [
+              scopedStudentOnly && st ? 'Murid Dampingan' : 'Jumlah Dampingan',
+              scopedStudentOnly && st
+                ? `: ${st.nama_lengkap} (${st.kelas})`
+                : `: ${sheetStudents.length} Murid Aktif`,
+            ],
+            ['Tahun Ajaran', `: ${ctx.config.tahun_ajaran}`],
+          ],
+          styles: { ...gridBaseStyles, fontSize: 10.5, cellPadding: 3 },
+          columnStyles: { 0: { fontStyle: 'bold', cellWidth: 46 } },
+        });
+
+        doc.setDrawColor(148, 163, 184);
+        doc.setLineWidth(0.3);
+        doc.line(20 + tFooter.dx, pageH - 36 + tFooter.dy, pageW - 20 + tFooter.dx, pageH - 36 + tFooter.dy);
+        let fy = pageH - 29 + tFooter.dy;
+        footerLines.slice(0, 5).forEach((line, idx) => {
+          doc.setFont(coverPdfFont, idx < 3 ? 'bold' : 'normal');
+          doc.setFontSize(Math.round((idx < 3 ? 10 : 8.5) * tFooter.scale));
+          doc.text(line, pageW / 2 + tFooter.dx, fy, { align: 'center' });
+          fy += 4.5 * tFooter.scale;
+        });
+        return;
+      }
+
+      // Modern Ornamental Cover PDF
+      if (cover.show_decorations) {
+        drawCoverOrnamentsPdf(
+          doc,
+          pageW,
+          pageH,
+          cover.accent_color,
+          cover.secondary_color,
+          isLandscape,
+          tOrnLeft,
+          tOrnRight
+        );
+      }
+
+      const scale = isLandscape ? 0.78 : 1;
+      let yCur = isLandscape ? 16 : Math.max(14, cover.top_padding_mm + 6);
+      const logoMm = Math.min(
+        isLandscape ? 54 : 84,
+        Math.max(8, cover.logo_size * 0.27 * tLogos.scale)
+      );
+      const gapMm = Math.max(3, cover.logo_gap * 0.26 * tLogos.scale);
+
+      if (showLeft && showRight && leftLogo && rightLogo) {
+        const totalW = logoMm * 2 + gapMm;
+        const startX = (pageW - totalW) / 2 + tLogos.dx;
+        const fL = fitDimensions(leftLogo.width, leftLogo.height, logoMm, logoMm);
+        const fR = fitDimensions(rightLogo.width, rightLogo.height, logoMm, logoMm);
         doc.addImage(
-          coverLogo.dataUrl,
+          leftLogo.dataUrl,
           'PNG',
-          (pageW - fitted.w) / 2,
-          78 + (36 - fitted.h) / 2,
+          startX + (logoMm - fL.w) / 2,
+          yCur + tLogos.dy + (logoMm - fL.h) / 2,
+          fL.w,
+          fL.h
+        );
+        doc.addImage(
+          rightLogo.dataUrl,
+          'PNG',
+          startX + logoMm + gapMm + (logoMm - fR.w) / 2,
+          yCur + tLogos.dy + (logoMm - fR.h) / 2,
+          fR.w,
+          fR.h
+        );
+        yCur += logoMm + (isLandscape ? 8 : 14);
+      } else if ((showLeft && leftLogo) || (showRight && rightLogo)) {
+        const single = showLeft && leftLogo ? leftLogo : rightLogo!;
+        const fitted = fitDimensions(single.width, single.height, logoMm, logoMm);
+        doc.addImage(
+          single.dataUrl,
+          'PNG',
+          (pageW - fitted.w) / 2 + tLogos.dx,
+          yCur + tLogos.dy + (logoMm - fitted.h) / 2,
           fitted.w,
           fitted.h
         );
-        tableStartY = 124;
+        yCur += logoMm + (isLandscape ? 8 : 14);
+      } else {
+        yCur += 12;
       }
 
-      autoTable(doc, {
-        startY: tableStartY,
-        margin: { left: pageW / 2 - 68, right: pageW / 2 - 68 },
-        theme: 'grid',
-        body: [
-          ['Satuan Pendidikan', `: ${ctx.config.nama_sekolah}`],
-          ['Nama Guru Wali', `: ${ctx.config.nama_guru_wali}`],
-          ['NIP / NUPTK', `: ${ctx.config.nip_guru_wali}`],
-          [
-            scopedStudentOnly && st ? 'Murid Dampingan' : 'Jumlah Dampingan',
-            scopedStudentOnly && st
-              ? `: ${st.nama_lengkap} (${st.kelas})`
-              : `: ${sheetStudents.length} Murid Aktif`,
-          ],
-          ['Tahun Ajaran', `: ${ctx.config.tahun_ajaran}`],
-        ],
-        styles: { ...gridBaseStyles, fontSize: 10.5, cellPadding: 3 },
-        columnStyles: { 0: { fontStyle: 'bold', cellWidth: 46 } },
-      });
+      doc.setTextColor(tr, tg, tb);
+      doc.setFont(coverPdfFont, 'bold');
+      if (cover.title_top) {
+        const pt1 = Math.round(cover.title_top_size * scale * 0.85 * tTitle.scale);
+        doc.setFontSize(pt1);
+        doc.text(cover.title_top.toUpperCase(), pageW / 2 + tTitle.dx, yCur + tTitle.dy + pt1 * 0.3, {
+          align: 'center',
+        });
+        yCur += pt1 * 0.42;
+      }
+      if (cover.title_main) {
+        const pt2 = Math.round(cover.title_main_size * scale * 0.85 * tTitle.scale);
+        doc.setFontSize(pt2);
+        doc.text(cover.title_main.toUpperCase(), pageW / 2 + tTitle.dx, yCur + tTitle.dy + pt2 * 0.3, {
+          align: 'center',
+        });
+        yCur += pt2 * 0.42;
+      }
 
-      doc.setDrawColor(148, 163, 184);
-      doc.setLineWidth(0.3);
-      doc.line(20, pageH - 34, pageW - 20, pageH - 34);
-      doc.setFont(pdfFont, 'bold');
-      doc.setFontSize(10.5);
-      doc.text(ctx.config.nama_sekolah, pageW / 2, pageH - 26, { align: 'center' });
-      doc.setFont(pdfFont, 'normal');
-      doc.text(`Tahun Pelajaran ${ctx.config.tahun_ajaran}`, pageW / 2, pageH - 20, {
-        align: 'center',
+      if (cover.show_divider) {
+        const divMm = Math.min(pageW - 30, Math.max(16, cover.divider_width * 0.26 * scale * tDivider.scale));
+        const divH = Math.min(4.2, Math.max(0.6, (cover.divider_height ?? 5) * 0.265 * tDivider.scale));
+        doc.setFillColor(ar, ag, ab);
+        doc.roundedRect(
+          (pageW - divMm) / 2 + tDivider.dx,
+          yCur + 3 + tDivider.dy,
+          divMm,
+          divH,
+          divH / 2,
+          divH / 2,
+          'F'
+        );
+        yCur += isLandscape ? 9 : 13;
+      } else {
+        yCur += 6;
+      }
+
+      doc.setFont(coverPdfFont, 'bold');
+      if (cover.subtitle_line1) {
+        const sPt = Math.round(cover.subtitle_size * scale * tSub.scale);
+        doc.setFontSize(sPt);
+        doc.text(cover.subtitle_line1, pageW / 2 + tSub.dx, yCur + 4 + tSub.dy, {
+          align: 'center',
+        });
+        yCur += Math.max(6, sPt * 0.48);
+      }
+      if (yearText) {
+        const yPt = Math.round(cover.year_size * scale * tSub.scale);
+        doc.setFontSize(yPt);
+        doc.text(yearText, pageW / 2 + tSub.dx, yCur + 4 + tSub.dy, { align: 'center' });
+        yCur += Math.max(7, yPt * 0.5);
+      }
+
+      if (badgeText) {
+        yCur += isLandscape ? 8 : 16;
+        const pctWidth = Math.min(96, Math.max(25, cover.badge_width ?? 76)) / 100;
+        const pillW = Math.min(pageW - 24, pageW * pctWidth * (isLandscape ? 0.82 : 0.92) * tBadge.scale);
+        const hasSub = Boolean(cover.badge_subtext?.trim());
+        const pillH = (hasSub ? 19 : 14) * tBadge.scale;
+        const pillX = (pageW - pillW) / 2 + tBadge.dx;
+        const pillY = yCur + tBadge.dy;
+        doc.setFillColor(pr, pg, pb);
+        doc.roundedRect(pillX, pillY, pillW, pillH, pillH / 2, pillH / 2, 'F');
+        doc.setTextColor(ptr, ptg, ptb);
+        doc.setFont(coverPdfFont, 'bold');
+        doc.setFontSize(Math.round(cover.badge_size * scale * tBadge.scale));
+        doc.text(badgeText, pageW / 2 + tBadge.dx, pillY + (hasSub ? 8.2 : 9.2) * tBadge.scale, {
+          align: 'center',
+        });
+        if (hasSub) {
+          doc.setFont(coverPdfFont, 'normal');
+          doc.setFontSize(Math.max(8, Math.round(cover.badge_size * 0.58 * scale * tBadge.scale)));
+          doc.text(cover.badge_subtext, pageW / 2 + tBadge.dx, pillY + 14.5 * tBadge.scale, {
+            align: 'center',
+          });
+        }
+        yCur += pillH + 6;
+      }
+
+      if (cover.show_student_meta) {
+        doc.setTextColor(51, 65, 85);
+        doc.setFont(coverPdfFont, 'normal');
+        doc.setFontSize(Math.round(9.5 * tMeta.scale));
+        doc.text(
+          scopedStudentOnly && st
+            ? `Murid Dampingan: ${st.nama_lengkap} (${st.kelas})`
+            : `Jumlah Murid Dampingan: ${sheetStudents.length} Murid Aktif`,
+          pageW / 2 + tMeta.dx,
+          yCur + 5 + tMeta.dy,
+          { align: 'center' }
+        );
+      }
+
+      // Bottom Institution Lines
+      doc.setTextColor(tr, tg, tb);
+      const totalFooterH = footerLines.length * 4.8 * tFooter.scale;
+      let fy = pageH - (isLandscape ? 14 : 18) - totalFooterH + tFooter.dy;
+      const footerPct = Math.min(96, Math.max(30, cover.footer_width ?? 86)) / 100;
+      const footerMaxW = Math.min(pageW - 24, pageW * footerPct);
+      footerLines.forEach((line, idx) => {
+        const isBold = idx < 3;
+        const fPt =
+          idx === 2
+            ? Math.round((cover.footer_size + 1.2) * scale * tFooter.scale)
+            : isBold
+              ? Math.round(cover.footer_size * scale * tFooter.scale)
+              : Math.max(7.5, Math.round((cover.footer_size - 2.3) * scale * tFooter.scale));
+        doc.setFont(coverPdfFont, isBold ? 'bold' : 'normal');
+        doc.setFontSize(fPt);
+        doc.text(line, pageW / 2 + tFooter.dx, fy, { align: 'center', maxWidth: footerMaxW });
+        fy += (isBold ? 4.8 : 4.2) * tFooter.scale;
       });
       return;
     }
@@ -1608,7 +2175,7 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
         },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
-      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser);
+      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser, imageMap);
     } else if (sheet === 'lampiran_a' && st) {
       doc.setFont(pdfFont, 'bold');
       doc.setFontSize(12);
@@ -1693,7 +2260,7 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
         columnStyles: { 0: { fontStyle: 'bold', cellWidth: 46, fillColor: [248, 250, 252] } },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
-      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser);
+      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser, imageMap);
     } else if (sheet === 'lampiran_b' && st) {
       const isAll = ctx.lampiranBPeriode === 'semua';
       doc.setFont(pdfFont, 'bold');
@@ -1765,7 +2332,7 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
         });
       }
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
-      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser);
+      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser, imageMap);
     } else if (sheet === 'lampiran_c') {
       doc.setFont(pdfFont, 'bold');
       doc.setFontSize(12);
@@ -1834,7 +2401,7 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
         },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
-      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser);
+      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser, imageMap);
     } else if (sheet === 'lampiran_d') {
       doc.setFont(pdfFont, 'bold');
       doc.setFontSize(12);
@@ -1884,7 +2451,7 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
         },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
-      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser);
+      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser, imageMap);
     } else if (sheet === 'lampiran_e' && st) {
       doc.setFont(pdfFont, 'bold');
       doc.setFontSize(11.5);
@@ -2002,11 +2569,11 @@ export async function exportPrintDocToPdf(ctx: PrintExportContext) {
         columnStyles: { 0: { fontStyle: 'bold', cellWidth: 55, fillColor: [248, 250, 252] } },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
-      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser);
+      renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser, imageMap);
     }
   });
 
-  doc.save(`Laporan_SOP_F4_${ctx.selectedDoc}.pdf`);
+  doc.save(`Laporan_SOP_F4_${rootCtx.selectedDoc}${buildExportFileSuffix(rootCtx)}.pdf`);
 }
 
 function makeWordImageRun(asset: ExportImageAsset, maxW: number, maxH: number): ImageRun {
@@ -2114,7 +2681,8 @@ function buildKopWordNodes(
 function buildSignatureWordNodes(
   config: WcPrintConfig,
   orientation: PaperOrientation,
-  currentUser?: WcUser | null
+  currentUser?: WcUser | null,
+  imageMap?: Map<string, ExportImageAsset | null>
 ): (Paragraph | Table)[] {
   const { sig, leftRows, rightRows } = resolveSignatureColumns(config, orientation, currentUser);
   const align =
@@ -2126,36 +2694,110 @@ function buildSignatureWordNodes(
           ? AlignmentType.JUSTIFIED
           : AlignmentType.LEFT;
 
-  const toParas = (rows: SignatureRow[]) => {
+  const showMaster = config.ttd_show_images !== false;
+  const kepsekAsset =
+    showMaster && config.ttd_show_kepsek !== false && imageMap
+      ? getPreloadedImage(imageMap, config.ttd_kepsek_url)
+      : null;
+  const stempelAsset =
+    showMaster && config.ttd_show_stempel !== false && imageMap
+      ? getPreloadedImage(imageMap, config.stempel_kepsek_url)
+      : null;
+  const guruUrl = currentUser?.ttd_url || config.ttd_guru_url;
+  const guruAsset =
+    showMaster && config.ttd_show_guru !== false && imageMap
+      ? getPreloadedImage(imageMap, guruUrl)
+      : null;
+
+  const leftRole: 'kepsek' | 'guru' = sig.ttd_layout === 'guru_kepsek' ? 'guru' : 'kepsek';
+  const rightRole: 'kepsek' | 'guru' = sig.ttd_layout === 'guru_kepsek' ? 'kepsek' : 'guru';
+
+  const toParas = (rows: SignatureRow[], role: 'kepsek' | 'guru') => {
     const hasExplicit = rows.some((r) => r.spacerBefore !== undefined);
     const fallbackIdx = Math.max(1, rows.length - 2);
-    return rows.map((r, idx) => {
+    const asset = role === 'kepsek' ? kepsekAsset : guruAsset;
+    const colStempel = role === 'kepsek' ? stempelAsset : null;
+    const rawT = role === 'kepsek' ? sig.ttd_kepsek_transform : sig.ttd_guru_transform;
+    const scale = Math.min(4.5, Math.max(0.2, rawT?.scale ?? 1));
+    const stempelT = sig.stempel_kepsek_transform;
+    const stempelScale = Math.min(4.5, Math.max(0.2, stempelT?.scale ?? 1));
+    const offsetX = rawT?.x ?? 0;
+    const offsetY = rawT?.y ?? 0;
+    const hasImg = Boolean(asset || colStempel);
+
+    const buildGraphicChildren = () => {
+      const runs: (ImageRun | TextRun)[] = [];
+      if (colStempel) {
+        const stempelDim = Math.round(90 * stempelScale);
+        runs.push(makeWordImageRun(colStempel, stempelDim, stempelDim));
+      }
+      if (colStempel && asset) {
+        runs.push(new TextRun({ text: ' ' }));
+      }
+      if (asset) {
+        const maxW = Math.round(136 * scale);
+        const maxH = Math.round(Math.max(44, Math.min(76, (sig.ttd_spacer || 48) + 10)) * scale);
+        runs.push(makeWordImageRun(asset, maxW, maxH));
+      }
+      return runs;
+    };
+
+    const paras: Paragraph[] = [];
+    let imgInserted = false;
+    rows.forEach((r, idx) => {
       const applySpacer =
         r.spacerBefore !== undefined ? r.spacerBefore : !hasExplicit && idx === fallbackIdx;
-      return new Paragraph({
-        alignment: align,
-        spacing: {
-          before: applySpacer ? Math.round((sig.ttd_spacer || 48) * 15) : 30,
-          after: 20,
-        },
-        children: [
-          new TextRun({
-            text: r.text || ' ',
-            bold: r.bold,
-            underline: r.underline ? {} : undefined,
-            size: 21,
-          }),
-        ],
-      });
+      if (applySpacer && hasImg && !imgInserted) {
+        imgInserted = true;
+        paras.push(
+          new Paragraph({
+            alignment: align,
+            indent: offsetX > 0 ? { left: Math.round(offsetX * 15) } : undefined,
+            spacing: {
+              before: Math.max(20, Math.round(80 + offsetY * 10)),
+              after: 40,
+            },
+            children: buildGraphicChildren(),
+          })
+        );
+      }
+      paras.push(
+        new Paragraph({
+          alignment: align,
+          spacing: {
+            before:
+              applySpacer && !hasImg ? Math.round((sig.ttd_spacer || 48) * 15) : 30,
+            after: 20,
+          },
+          children: [
+            new TextRun({
+              text: r.text || ' ',
+              bold: r.bold,
+              underline: r.underline ? {} : undefined,
+              size: 21,
+            }),
+          ],
+        })
+      );
     });
+    if (hasImg && !imgInserted) {
+      paras.push(
+        new Paragraph({
+          alignment: align,
+          spacing: { before: 80, after: 40 },
+          children: buildGraphicChildren(),
+        })
+      );
+    }
+    return paras;
   };
 
   if (sig.ttd_layout === 'stacked') {
     return [
       new Paragraph({ spacing: { before: 240 }, children: [] }),
-      ...toParas(leftRows),
+      ...toParas(leftRows, leftRole),
       new Paragraph({ spacing: { before: 180 }, children: [] }),
-      ...toParas(rightRows),
+      ...toParas(rightRows, rightRole),
     ];
   }
 
@@ -2182,12 +2824,12 @@ function buildSignatureWordNodes(
             new TableCell({
               borders: noBorders,
               width: { size: 50, type: WidthType.PERCENTAGE },
-              children: toParas(leftRows),
+              children: toParas(leftRows, leftRole),
             }),
             new TableCell({
               borders: noBorders,
               width: { size: 50, type: WidthType.PERCENTAGE },
-              children: toParas(rightRows),
+              children: toParas(rightRows, rightRole),
             }),
           ],
         }),
@@ -2249,30 +2891,30 @@ function makeWordTable(headers: string[], rows: string[][]): Table {
   });
 }
 
-export async function exportPrintDocToWord(ctx: PrintExportContext) {
-  const fallbackSt = ctx.activeStudent ?? ctx.students[0] ?? null;
-  const targetStudents: WcStudent[] =
-    ctx.selectedStudents && ctx.selectedStudents.length > 0
-      ? ctx.selectedStudents
-      : fallbackSt
-        ? [fallbackSt]
-        : [];
-  const tasks = buildPrintTasks(
-    ctx.selectedDoc,
-    targetStudents,
-    fallbackSt,
-    ctx.multiStudentOrder ?? 'berkas_per_orang'
-  );
+export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
+  const entries = expandPrintBundleTasks(rootCtx);
+  if (entries.length === 0) {
+    throw new Error('Tidak ada halaman laporan yang dapat diekspor untuk pilihan guru/murid saat ini.');
+  }
 
-  const imageUrls: (string | undefined)[] = [ctx.config.logo_kiri, ctx.config.logo_kanan];
-  targetStudents.forEach((s) => imageUrls.push(s.foto_url));
-  if (fallbackSt?.foto_url) imageUrls.push(fallbackSt.foto_url);
-  ctx.logs.forEach((l) => {
-    if (l.foto_url) imageUrls.push(l.foto_url);
+  const imageUrls: (string | undefined)[] = [
+    rootCtx.config.logo_kiri,
+    rootCtx.config.logo_kanan,
+    rootCtx.config.ttd_kepsek_url,
+    rootCtx.config.stempel_kepsek_url,
+    rootCtx.config.ttd_guru_url,
+  ];
+  entries.forEach(({ bundleCtx }) => {
+    if (bundleCtx.currentUser?.ttd_url) imageUrls.push(bundleCtx.currentUser.ttd_url);
+    bundleCtx.students.forEach((s) => imageUrls.push(s.foto_url));
+    bundleCtx.selectedStudents?.forEach((s) => imageUrls.push(s.foto_url));
+    bundleCtx.logs.forEach((l) => {
+      if (l.foto_url) imageUrls.push(l.foto_url);
+    });
   });
   const imageMap = await preloadExportImages(imageUrls);
 
-  const sections = tasks.map(({ sheet, student: st, scopedStudentOnly }) => {
+  const sections = entries.map(({ bundleCtx: ctx, task: { sheet, student: st, scopedStudentOnly } }) => {
     const ori = getSheetOri(ctx.config, sheet);
     const isLandscape = ori === 'landscape';
     const children: (Paragraph | Table)[] = [];
@@ -2281,64 +2923,289 @@ export async function exportPrintDocToWord(ctx: PrintExportContext) {
       scopedStudentOnly && st ? ctx.logs.filter((l) => l.student_id === st.id) : ctx.logs;
 
     if (sheet === 'sampul') {
-      const coverLogo = getPreloadedImage(imageMap, ctx.config.logo_kiri);
-      children.push(
-        new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { before: 900, after: 120 },
-          children: [
-            new TextRun({
-              text: 'DOKUMEN RESMI PENDAMPINGAN PERWALIAN SEKOLAH',
-              bold: true,
-              size: 22,
-            }),
-          ],
-        }),
-        new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { after: 120 },
-          children: [new TextRun({ text: 'BUKU JURNAL GURU WALI', bold: true, size: 44 })],
-        }),
-        new Paragraph({
-          alignment: AlignmentType.CENTER,
-          spacing: { after: 400 },
-          children: [
-            new TextRun({
-              text: 'Berdasarkan Peraturan Menteri Pendidikan Dasar dan Menengah Nomor 11 Tahun 2025',
-              bold: true,
-              size: 22,
-            }),
-          ],
-        })
+      const { cover, yearText, badgeText, footerLines } = resolveCoverDetails(
+        ctx.config,
+        ctx.currentUser
       );
+      const leftLogo = getPreloadedImage(imageMap, ctx.config.logo_kiri);
+      const rightLogo = getPreloadedImage(imageMap, ctx.config.logo_kanan);
+      const showLeft = cover.show_logos && cover.logo_layout !== 'right_only' && Boolean(leftLogo);
+      const showRight = cover.show_logos && cover.logo_layout !== 'left_only' && Boolean(rightLogo);
+      const logoSizePx = Math.min(132, Math.max(48, cover.logo_size));
+      const noBorder = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' };
+      const noCellBorders = { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder };
+      const titleHex = (cover.title_color || '#0f172a').replace('#', '');
+      const accentHex = (cover.accent_color || '#7c22a8').replace('#', '');
+      const pillBgHex = (cover.badge_bg_color || '#dfc7f7').replace('#', '');
+      const pillTextHex = (cover.badge_text_color || '#0f172a').replace('#', '');
 
-      if (coverLogo) {
+      if (showLeft && showRight && leftLogo && rightLogo) {
+        children.push(
+          new Table({
+            width: { size: 42, type: WidthType.PERCENTAGE },
+            alignment: AlignmentType.CENTER,
+            borders: {
+              ...noCellBorders,
+              insideHorizontal: noBorder,
+              insideVertical: noBorder,
+            },
+            rows: [
+              new TableRow({
+                children: [
+                  new TableCell({
+                    borders: noCellBorders,
+                    children: [
+                      new Paragraph({
+                        alignment: AlignmentType.CENTER,
+                        children: [makeWordImageRun(leftLogo, logoSizePx, logoSizePx)],
+                      }),
+                    ],
+                  }),
+                  new TableCell({
+                    borders: noCellBorders,
+                    children: [
+                      new Paragraph({
+                        alignment: AlignmentType.CENTER,
+                        children: [makeWordImageRun(rightLogo, logoSizePx, logoSizePx)],
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+            ],
+          }),
+          new Paragraph({ spacing: { after: 320 }, children: [] })
+        );
+      } else if ((showLeft && leftLogo) || (showRight && rightLogo)) {
+        const single = showLeft && leftLogo ? leftLogo : rightLogo!;
         children.push(
           new Paragraph({
             alignment: AlignmentType.CENTER,
-            spacing: { before: 200, after: 420 },
-            children: [makeWordImageRun(coverLogo, 128, 128)],
+            spacing: { before: 320, after: 340 },
+            children: [makeWordImageRun(single, logoSizePx, logoSizePx)],
+          })
+        );
+      } else {
+        children.push(new Paragraph({ spacing: { before: 420 }, children: [] }));
+      }
+
+      if (cover.title_top) {
+        children.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 60 },
+            children: [
+              new TextRun({
+                text: cover.title_top.toUpperCase(),
+                bold: true,
+                color: titleHex,
+                size: Math.round(cover.title_top_size * 1.7),
+              }),
+            ],
           })
         );
       }
 
-      children.push(
-        makeWordTable(
-          ['Keterangan', 'Isian'],
-          [
-            ['Satuan Pendidikan', ctx.config.nama_sekolah],
-            ['Nama Guru Wali', ctx.config.nama_guru_wali],
-            ['NIP / NUPTK', ctx.config.nip_guru_wali],
-            [
-              scopedStudentOnly && st ? 'Murid Dampingan' : 'Jumlah Dampingan',
-              scopedStudentOnly && st
-                ? `${st.nama_lengkap} · ${st.kelas}`
-                : `${sheetStudents.length} Murid Aktif`,
+      if (cover.title_main) {
+        children.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 180 },
+            children: [
+              new TextRun({
+                text: cover.title_main.toUpperCase(),
+                bold: true,
+                color: titleHex,
+                size: Math.round(cover.title_main_size * 1.7),
+              }),
             ],
-            ['Tahun Ajaran', ctx.config.tahun_ajaran],
-          ]
-        )
-      );
+          })
+        );
+      }
+
+      if (cover.show_divider && cover.style === 'modern_ornament') {
+        children.push(
+          new Table({
+            width: { size: 36, type: WidthType.PERCENTAGE },
+            alignment: AlignmentType.CENTER,
+            borders: {
+              top: noBorder,
+              left: noBorder,
+              right: noBorder,
+              bottom: { style: BorderStyle.SINGLE, size: 18, color: accentHex },
+              insideHorizontal: noBorder,
+              insideVertical: noBorder,
+            },
+            rows: [
+              new TableRow({
+                children: [
+                  new TableCell({
+                    borders: {
+                      top: noBorder,
+                      left: noBorder,
+                      right: noBorder,
+                      bottom: { style: BorderStyle.SINGLE, size: 18, color: accentHex },
+                    },
+                    children: [new Paragraph({ spacing: { before: 0, after: 0 }, children: [] })],
+                  }),
+                ],
+              }),
+            ],
+          }),
+          new Paragraph({ spacing: { after: 220 }, children: [] })
+        );
+      }
+
+      if (cover.subtitle_line1) {
+        children.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 80 },
+            children: [
+              new TextRun({
+                text: cover.subtitle_line1,
+                bold: true,
+                color: titleHex,
+                size: Math.round(cover.subtitle_size * 1.9),
+              }),
+            ],
+          })
+        );
+      }
+
+      if (yearText) {
+        children.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { after: 560 },
+            children: [
+              new TextRun({
+                text: yearText,
+                bold: true,
+                color: titleHex,
+                size: Math.round(cover.year_size * 1.9),
+              }),
+            ],
+          })
+        );
+      }
+
+      if (cover.style === 'classic_formal') {
+        children.push(
+          makeWordTable(
+            ['Keterangan', 'Isian'],
+            [
+              ['Satuan Pendidikan', ctx.config.nama_sekolah],
+              ['Nama Guru Wali', badgeText || ctx.config.nama_guru_wali],
+              ['NIP / NUPTK', ctx.currentUser?.nip || ctx.config.nip_guru_wali],
+              [
+                scopedStudentOnly && st ? 'Murid Dampingan' : 'Jumlah Dampingan',
+                scopedStudentOnly && st
+                  ? `${st.nama_lengkap} · ${st.kelas}`
+                  : `${sheetStudents.length} Murid Aktif`,
+              ],
+              ['Tahun Ajaran', ctx.config.tahun_ajaran],
+            ]
+          )
+        );
+      } else {
+        if (badgeText) {
+          children.push(
+            new Table({
+              width: { size: Math.min(96, Math.max(25, cover.badge_width ?? 76)), type: WidthType.PERCENTAGE },
+              alignment: AlignmentType.CENTER,
+              borders: {
+                ...noCellBorders,
+                insideHorizontal: noBorder,
+                insideVertical: noBorder,
+              },
+              rows: [
+                new TableRow({
+                  children: [
+                    new TableCell({
+                      borders: noCellBorders,
+                      shading: { fill: pillBgHex },
+                      margins: { top: 180, bottom: 180, left: 260, right: 260 },
+                      children: [
+                        new Paragraph({
+                          alignment: AlignmentType.CENTER,
+                          children: [
+                            new TextRun({
+                              text: badgeText,
+                              bold: true,
+                              color: pillTextHex,
+                              size: Math.round(cover.badge_size * 1.9),
+                            }),
+                          ],
+                        }),
+                        ...(cover.badge_subtext?.trim()
+                          ? [
+                              new Paragraph({
+                                alignment: AlignmentType.CENTER,
+                                spacing: { before: 40 },
+                                children: [
+                                  new TextRun({
+                                    text: cover.badge_subtext,
+                                    color: pillTextHex,
+                                    size: Math.round(cover.badge_size * 1.15),
+                                  }),
+                                ],
+                              }),
+                            ]
+                          : []),
+                      ],
+                    }),
+                  ],
+                }),
+              ],
+            }),
+            new Paragraph({ spacing: { after: 360 }, children: [] })
+          );
+        }
+
+        if (cover.show_student_meta) {
+          children.push(
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              spacing: { after: 480 },
+              children: [
+                new TextRun({
+                  text:
+                    scopedStudentOnly && st
+                      ? `Murid Dampingan: ${st.nama_lengkap} (${st.kelas})`
+                      : `Jumlah Murid Dampingan: ${sheetStudents.length} Murid Aktif`,
+                  size: 20,
+                }),
+              ],
+            })
+          );
+        } else {
+          children.push(new Paragraph({ spacing: { after: 1200 }, children: [] }));
+        }
+      }
+
+      footerLines.forEach((line, idx) => {
+        const isBold = idx < 3;
+        children.push(
+          new Paragraph({
+            alignment: AlignmentType.CENTER,
+            spacing: { before: idx === 3 ? 60 : 0, after: 25 },
+            children: [
+              new TextRun({
+                text: line,
+                bold: isBold,
+                color: titleHex,
+                size:
+                  idx === 2
+                    ? Math.round((cover.footer_size + 1.5) * 1.9)
+                    : isBold
+                      ? Math.round(cover.footer_size * 1.9)
+                      : Math.max(15, Math.round((cover.footer_size - 2) * 1.9)),
+              }),
+            ],
+          })
+        );
+      });
     } else {
       children.push(...buildKopWordNodes(ctx.config, imageMap));
       children.push(new Paragraph({ spacing: { before: 140 }, children: [] }));
@@ -2676,7 +3543,7 @@ export async function exportPrintDocToWord(ctx: PrintExportContext) {
         );
       }
 
-      children.push(...buildSignatureWordNodes(ctx.config, ori, ctx.currentUser));
+      children.push(...buildSignatureWordNodes(ctx.config, ori, ctx.currentUser, imageMap));
     }
 
     return {
@@ -2701,19 +3568,49 @@ export async function exportPrintDocToWord(ctx: PrintExportContext) {
 
   const doc = new Document({ sections });
   const blob = await Packer.toBlob(doc);
-  triggerDownload(blob, `Laporan_SOP_F4_${ctx.selectedDoc}.docx`);
+  triggerDownload(
+    blob,
+    `Laporan_SOP_F4_${rootCtx.selectedDoc}${buildExportFileSuffix(rootCtx)}.docx`
+  );
 }
 
 export function exportPrintReportXls(ctx: PrintExportContext, isTemplate = false) {
   const wb = XLSX.utils.book_new();
+  const hasMultiBundles = Boolean(ctx.guruBundles && ctx.guruBundles.length > 0);
+  const allStudents = hasMultiBundles
+    ? Array.from(
+        new Map(
+          ctx.guruBundles!.flatMap((b) => b.students).map((s) => [s.id, s])
+        ).values()
+      )
+    : ctx.students;
+  const allSelectedStudents = hasMultiBundles
+    ? Array.from(
+        new Map(
+          ctx.guruBundles!
+            .flatMap((b) => (b.selectedStudents && b.selectedStudents.length > 0 ? b.selectedStudents : b.students))
+            .map((s) => [s.id, s])
+        ).values()
+      )
+    : ctx.selectedStudents && ctx.selectedStudents.length > 0
+      ? ctx.selectedStudents
+      : ctx.students;
+  const allLogs = hasMultiBundles
+    ? Array.from(
+        new Map(
+          ctx.guruBundles!.flatMap((b) => b.logs).map((l) => [l.id, l])
+        ).values()
+      )
+    : ctx.logs;
+  const activeGuruUser = ctx.guruBundles?.[0]?.currentUser ?? ctx.currentUser;
 
   // Sheet 1: Identitas & Kop Surat (editable template & export)
   const configRows: Record<string, string | number>[] = [
     { Field: 'Nama Sekolah', Nilai: ctx.config.nama_sekolah },
     { Field: 'Tahun Ajaran', Nilai: ctx.config.tahun_ajaran },
     { Field: 'Tempat & Tanggal', Nilai: resolvePrintTempatTanggal(ctx.config) },
-    { Field: 'Nama Guru Wali', Nilai: ctx.config.nama_guru_wali },
-    { Field: 'NIP Guru Wali', Nilai: ctx.config.nip_guru_wali },
+    { Field: 'Nama Guru Wali', Nilai: activeGuruUser?.nama || ctx.config.nama_guru_wali },
+    { Field: 'NIP Guru Wali', Nilai: activeGuruUser?.nip || ctx.config.nip_guru_wali },
     { Field: 'Nama Kepala Sekolah', Nilai: ctx.config.nama_kepsek },
     { Field: 'NIP Kepala Sekolah', Nilai: ctx.config.nip_kepsek },
     ...ctx.config.kop_lines.map((line, i) => ({
@@ -2725,8 +3622,21 @@ export function exportPrintReportXls(ctx: PrintExportContext, isTemplate = false
   wsConfig['!cols'] = [{ wch: 24 }, { wch: 70 }];
   XLSX.utils.book_append_sheet(wb, wsConfig, 'Identitas_Kop');
 
+  if (!isTemplate && ctx.guruBundles && ctx.guruBundles.length > 0) {
+    const guruRows = ctx.guruBundles.map((b, idx) => ({
+      No: idx + 1,
+      'Nama Guru Wali': b.currentUser?.nama || '-',
+      'NIP / Login': b.currentUser?.nip || '-',
+      Jabatan: b.currentUser?.jabatan || b.currentUser?.role || 'Guru Wali',
+      'Jumlah Murid': b.students.length,
+      'Jumlah Jurnal': b.logs.length,
+    }));
+    const wsGuru = XLSX.utils.json_to_sheet(guruRows);
+    XLSX.utils.book_append_sheet(wb, wsGuru, 'Daftar_Guru_Wali');
+  }
+
   // Sheet 2: Lampiran A (Data Murid)
-  const studentRows = (ctx.students.length > 0 ? ctx.students : []).map(getStudentExportColumns);
+  const studentRows = (allStudents.length > 0 ? allStudents : []).map(getStudentExportColumns);
   const wsMurid = XLSX.utils.json_to_sheet(
     studentRows.length > 0 ? studentRows : [STUDENT_TEMPLATE_SAMPLE]
   );
@@ -2734,13 +3644,13 @@ export function exportPrintReportXls(ctx: PrintExportContext, isTemplate = false
 
   if (!isTemplate) {
     // Sheet 3: Lampiran B (5 Aspek 4 Periode)
-    const aspekStudents =
-      ctx.selectedStudents && ctx.selectedStudents.length > 0 ? ctx.selectedStudents : ctx.students;
+    const aspekStudents = allSelectedStudents;
     const aspekRows: Record<string, string>[] = [];
     aspekStudents.forEach((st) => {
       EVALUASI_PERIODES.forEach((p) => {
         const snap = getSnapshotForPeriode(st.perkembangan, p.value);
         aspekRows.push({
+          'Guru Wali': st.guru_wali_nama || '-',
           'Nama Murid': st.nama_lengkap,
           Kelas: st.kelas,
           Periode: p.label,
@@ -2756,7 +3666,7 @@ export function exportPrintReportXls(ctx: PrintExportContext, isTemplate = false
     XLSX.utils.book_append_sheet(wb, wsAspek, 'Lampiran_B_5_Aspek');
 
     // Sheet 4: Lampiran C (Jurnal)
-    const logRows = ctx.logs.map((l, idx) => ({
+    const logRows = allLogs.map((l, idx) => ({
       No: idx + 1,
       Tanggal: l.tanggal,
       Sesi: l.sesi_ke,
@@ -2771,8 +3681,9 @@ export function exportPrintReportXls(ctx: PrintExportContext, isTemplate = false
     XLSX.utils.book_append_sheet(wb, wsLogs, 'Lampiran_C_Jurnal');
 
     // Sheet 5: Lampiran D (Daftar Hadir 1-9)
-    const attRows = ctx.students.map((st, idx) => ({
+    const attRows = allStudents.map((st, idx) => ({
       No: idx + 1,
+      'Guru Wali': st.guru_wali_nama || '-',
       'Nama Murid': st.nama_lengkap,
       Kelas: st.kelas,
       P1: st.kehadiran?.[0] ? 'Hadir' : '-',
@@ -2794,7 +3705,7 @@ export function exportPrintReportXls(ctx: PrintExportContext, isTemplate = false
     wb,
     isTemplate
       ? 'Template_Cetak_SOP_F4_WaliConnect.xlsx'
-      : `Laporan_Cetak_SOP_F4_${ctx.selectedDoc}.xlsx`
+      : `Laporan_Cetak_SOP_F4_${ctx.selectedDoc}${buildExportFileSuffix(ctx)}.xlsx`
   );
 }
 

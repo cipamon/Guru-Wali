@@ -40,6 +40,57 @@ export async function compressImageFile(
   });
 }
 
+export async function compressSignatureFile(
+  file: File,
+  maxDimension = 420
+): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Gagal membaca file tanda tangan.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Format gambar tanda tangan tidak valid.'));
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        let { width, height } = img;
+        if (width > maxDimension || height > maxDimension) {
+          if (width >= height) {
+            height = Math.max(1, Math.round((height * maxDimension) / width));
+            width = maxDimension;
+          } else {
+            width = Math.max(1, Math.round((width * maxDimension) / height));
+            height = maxDimension;
+          }
+        }
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          reject(new Error('Canvas context tidak tersedia.'));
+          return;
+        }
+        ctx.clearRect(0, 0, width, height);
+        ctx.drawImage(img, 0, 0, width, height);
+        let dataUrl = canvas.toDataURL('image/png');
+        const retryScales = [0.72, 0.54, 0.4, 0.28];
+        for (const scale of retryScales) {
+          if (dataUrl.length <= 175000) break;
+          const cw = Math.max(64, Math.round(width * scale));
+          const ch = Math.max(32, Math.round(height * scale));
+          canvas.width = cw;
+          canvas.height = ch;
+          ctx.clearRect(0, 0, cw, ch);
+          ctx.drawImage(img, 0, 0, cw, ch);
+          dataUrl = canvas.toDataURL('image/png');
+        }
+        resolve(dataUrl);
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
 export function calcAttendancePct(kehadiran?: boolean[]): number {
   if (!Array.isArray(kehadiran) || kehadiran.length === 0) return 0;
   const present = kehadiran.filter(Boolean).length;

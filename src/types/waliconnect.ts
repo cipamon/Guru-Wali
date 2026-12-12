@@ -9,6 +9,7 @@ export interface WcUser {
   linked_student_id?: string;
   jabatan?: string;
   foto_url?: string;
+  ttd_url?: string;
   created_at?: string;
 }
 
@@ -282,6 +283,12 @@ export type SheetKey =
 
 export type PaperOrientation = 'portrait' | 'landscape';
 
+export interface SignatureImageTransform {
+  x: number;
+  y: number;
+  scale: number;
+}
+
 export interface SignatureSettings {
   ttd_layout: 'kepsek_guru' | 'guru_kepsek' | 'stacked';
   ttd_offset_x: number;
@@ -291,6 +298,77 @@ export interface SignatureSettings {
   ttd_align: 'left' | 'center' | 'right' | 'justify';
   ttd_left_rows: SignatureRow[];
   ttd_right_rows: SignatureRow[];
+  ttd_kepsek_transform?: SignatureImageTransform;
+  ttd_guru_transform?: SignatureImageTransform;
+  stempel_kepsek_transform?: SignatureImageTransform;
+}
+
+export type CoverTemplateStyle = 'modern_ornament' | 'classic_formal';
+
+export type CoverFontChoice =
+  | 'rounded'
+  | 'nunito'
+  | 'jakarta'
+  | 'times'
+  | 'arial'
+  | 'georgia'
+  | 'calibri';
+
+export type CoverElementKey =
+  | 'logos'
+  | 'title'
+  | 'divider'
+  | 'subtitle'
+  | 'badge'
+  | 'student_meta'
+  | 'footer'
+  | 'ornament_left'
+  | 'ornament_right';
+
+export interface CoverElementTransform {
+  x: number;
+  y: number;
+  scale?: number;
+  rotate?: number;
+}
+
+export interface CoverConfig {
+  style: CoverTemplateStyle;
+  font_family: CoverFontChoice;
+  show_logos: boolean;
+  logo_layout: 'dual_center' | 'left_only' | 'right_only';
+  logo_size: number;
+  logo_gap: number;
+  title_top: string;
+  title_top_size: number;
+  title_main: string;
+  title_main_size: number;
+  title_color: string;
+  show_divider: boolean;
+  divider_width: number;
+  divider_height?: number;
+  accent_color: string;
+  secondary_color: string;
+  subtitle_line1: string;
+  subtitle_size: number;
+  year_mode: 'auto' | 'manual';
+  year_text: string;
+  year_size: number;
+  badge_mode: 'auto_user' | 'manual' | 'hidden';
+  badge_text: string;
+  badge_subtext: string;
+  badge_bg_color: string;
+  badge_text_color: string;
+  badge_size: number;
+  badge_width?: number;
+  show_student_meta: boolean;
+  show_decorations: boolean;
+  footer_mode: 'manual' | 'from_kop';
+  footer_lines: string[];
+  footer_size: number;
+  footer_width?: number;
+  top_padding_mm: number;
+  elements?: Partial<Record<CoverElementKey, CoverElementTransform>>;
 }
 
 export interface WcPrintConfig extends SignatureSettings {
@@ -299,6 +377,13 @@ export interface WcPrintConfig extends SignatureSettings {
   kota_cetak?: string;
   tanggal_cetak_mode?: 'auto' | 'manual';
   ttd_kanan_mode?: 'auto_user' | 'manual';
+  ttd_kepsek_url?: string;
+  ttd_guru_url?: string;
+  stempel_kepsek_url?: string;
+  ttd_show_images?: boolean;
+  ttd_show_kepsek?: boolean;
+  ttd_show_guru?: boolean;
+  ttd_show_stempel?: boolean;
   logo_kiri: string;
   logo_kanan: string;
   logo_kiri_size?: number;
@@ -312,6 +397,7 @@ export interface WcPrintConfig extends SignatureSettings {
   orientations?: Partial<Record<SheetKey, PaperOrientation>>;
   doc_font?: FontFamilyChoice;
   ttd_landscape?: SignatureSettings;
+  cover_config?: CoverConfig;
 }
 
 export type ThemeAccentId =

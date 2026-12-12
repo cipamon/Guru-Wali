@@ -6,7 +6,7 @@ service cloud.firestore {
     }
 
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_.\\-]+$');
     }
 
     function isStr(val, minLen, maxLen) {
@@ -23,7 +23,7 @@ service cloud.firestore {
 
     function isValidWcUser(data) {
       return data.keys().hasAll(['nama', 'nip', 'role', 'password'])
-        && data.keys().hasOnly(['id', 'nama', 'nip', 'role', 'password', 'linked_student_id', 'jabatan', 'foto_url', 'created_at'])
+        && data.keys().hasOnly(['id', 'nama', 'nip', 'role', 'password', 'linked_student_id', 'jabatan', 'foto_url', 'ttd_url', 'created_at'])
         && isOptStr(data, 'id', 128)
         && isStr(data.nama, 1, 160)
         && isStr(data.nip, 1, 64)
@@ -32,6 +32,7 @@ service cloud.firestore {
         && isOptStr(data, 'linked_student_id', 128)
         && isOptStr(data, 'jabatan', 160)
         && isOptStr(data, 'foto_url', 600000)
+        && isOptStr(data, 'ttd_url', 260000)
         && isOptStr(data, 'created_at', 64);
     }
 
@@ -150,17 +151,27 @@ service cloud.firestore {
     function isValidWcPrintConfig(data) {
       return data.keys().hasOnly([
           'tahun_ajaran', 'tempat_tanggal', 'kota_cetak', 'tanggal_cetak_mode', 'ttd_kanan_mode',
+          'ttd_kepsek_url', 'ttd_guru_url', 'stempel_kepsek_url',
+          'ttd_show_images', 'ttd_show_kepsek', 'ttd_show_guru', 'ttd_show_stempel',
           'logo_kiri', 'logo_kanan', 'logo_kiri_size', 'logo_kanan_size', 'kop_lines',
           'ttd_layout', 'ttd_offset_x', 'ttd_left_offset_x', 'ttd_right_offset_x', 'ttd_spacer', 'ttd_align',
-          'ttd_left_rows', 'ttd_right_rows', 'nama_sekolah',
-          'nama_guru_wali', 'nip_guru_wali', 'nama_kepsek', 'nip_kepsek',
-          'orientations', 'doc_font', 'ttd_landscape'
+          'ttd_left_rows', 'ttd_right_rows',
+          'ttd_kepsek_transform', 'ttd_guru_transform', 'stempel_kepsek_transform',
+          'nama_sekolah', 'nama_guru_wali', 'nip_guru_wali', 'nama_kepsek', 'nip_kepsek',
+          'orientations', 'doc_font', 'ttd_landscape', 'cover_config'
         ])
         && isOptStr(data, 'tahun_ajaran', 64)
         && isOptStr(data, 'tempat_tanggal', 160)
         && isOptStr(data, 'kota_cetak', 100)
         && (!('tanggal_cetak_mode' in data) || data.tanggal_cetak_mode in ['auto', 'manual'])
         && (!('ttd_kanan_mode' in data) || data.ttd_kanan_mode in ['auto_user', 'manual'])
+        && isOptStr(data, 'ttd_kepsek_url', 260000)
+        && isOptStr(data, 'ttd_guru_url', 260000)
+        && isOptStr(data, 'stempel_kepsek_url', 260000)
+        && (!('ttd_show_images' in data) || data.ttd_show_images is bool)
+        && (!('ttd_show_kepsek' in data) || data.ttd_show_kepsek is bool)
+        && (!('ttd_show_guru' in data) || data.ttd_show_guru is bool)
+        && (!('ttd_show_stempel' in data) || data.ttd_show_stempel is bool)
         && isOptStr(data, 'logo_kiri', 600000)
         && isOptStr(data, 'logo_kanan', 600000)
         && (!('logo_kiri_size' in data) || (data.logo_kiri_size is number && data.logo_kiri_size >= 24 && data.logo_kiri_size <= 220))
@@ -174,6 +185,9 @@ service cloud.firestore {
         && (!('ttd_align' in data) || data.ttd_align in ['left', 'center', 'right', 'justify'])
         && (!('ttd_left_rows' in data) || (data.ttd_left_rows is list && data.ttd_left_rows.size() <= 15))
         && (!('ttd_right_rows' in data) || (data.ttd_right_rows is list && data.ttd_right_rows.size() <= 15))
+        && (!('ttd_kepsek_transform' in data) || data.ttd_kepsek_transform is map)
+        && (!('ttd_guru_transform' in data) || data.ttd_guru_transform is map)
+        && (!('stempel_kepsek_transform' in data) || data.stempel_kepsek_transform is map)
         && isOptStr(data, 'nama_sekolah', 200)
         && isOptStr(data, 'nama_guru_wali', 160)
         && isOptStr(data, 'nip_guru_wali', 64)
@@ -181,7 +195,8 @@ service cloud.firestore {
         && isOptStr(data, 'nip_kepsek', 64)
         && (!('orientations' in data) || data.orientations is map)
         && isOptStr(data, 'doc_font', 40)
-        && (!('ttd_landscape' in data) || data.ttd_landscape is map);
+        && (!('ttd_landscape' in data) || data.ttd_landscape is map)
+        && (!('cover_config' in data) || data.cover_config is map);
     }
 
     function isValidWcAppConfig(data) {
@@ -237,6 +252,12 @@ service cloud.firestore {
           && (!('data_locked' in request.resource.data) || request.resource.data.data_locked is bool)
           && isOptStr(request.resource.data, 'data_locked_at', 64)
           && isOptStr(request.resource.data, 'data_locked_by', 160)
+          && isOptStr(request.resource.data, 'updated_at', 64)
+        ) ||
+        (
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['guru_wali_id', 'guru_wali_nama', 'updated_at'])
+          && isOptStr(request.resource.data, 'guru_wali_id', 128)
+          && isOptStr(request.resource.data, 'guru_wali_nama', 160)
           && isOptStr(request.resource.data, 'updated_at', 64)
         )
       );

@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Users,
   UserCheck,
@@ -9,14 +9,12 @@ import {
   Loader2,
   Check,
   Sparkles,
+  AlertCircle,
 } from 'lucide-react';
-import { doc, setDoc, writeBatch } from 'firebase/firestore';
+import { doc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
   COLLECTIONS,
   db,
-  handleFirestoreError,
-  OperationType,
-  sanitizeStudentForFirestore,
 } from '../lib/firebase';
 import {
   downloadRecordsXlsTemplate,
@@ -38,6 +36,8 @@ interface PerwalianAssignmentPanelProps {
   currentUser: WcUser;
 }
 
+const MAX_BATCH_OPS = 400;
+
 export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> = ({
   users,
   students,
@@ -50,6 +50,11 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
     if (isAdmin) return filtered;
     return filtered.filter((u) => u.id === currentUser.id);
   }, [users, isAdmin, currentUser.id]);
+
+  const validStaffIdSet = useMemo(
+    () => new Set(users.filter((u) => u.role === 'Guru Wali' || u.role === 'Admin').map((u) => u.id)),
+    [users]
+  );
 
   const [selectedGuruId, setSelectedGuruId] = useState<string>(() => {
     if (!isAdmin) return currentUser.id;
@@ -67,6 +72,8 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
   const selectedGuru = guruList.find((g) => g.id === selectedGuruId) ?? null;
 
   const [checkedStudentIds, setCheckedStudentIds] = useState<string[]>([]);
+  const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
+  const prevGuruIdRef = useRef<string>('');
   const [searchQuery, setSearchQuery] = useState('');
   const [classFilter, setClassFilter] = useState('Semua');
   const [assignFilter, setAssignFilter] = useState<
@@ -75,17 +82,36 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
   const [savingBatch, setSavingBatch] = useState(false);
   const [updatingSingleId, setUpdatingSingleId] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
   const [infoStudent, setInfoStudent] = useState<WcStudent | null>(null);
 
   useEffect(() => {
     if (!selectedGuruId) {
+      prevGuruIdRef.current = '';
       setCheckedStudentIds([]);
+      setHasUnsavedChanges(false);
       return;
     }
-    setCheckedStudentIds(
-      students.filter((s) => s.guru_wali_id === selectedGuruId).map((s) => s.id)
-    );
-  }, [selectedGuruId, students]);
+    const guruSwitched = prevGuruIdRef.current !== selectedGuruId;
+    if (guruSwitched) {
+      prevGuruIdRef.current = selectedGuruId;
+      setCheckedStudentIds(
+        students.filter((s) => s.guru_wali_id === selectedGuruId).map((s) => s.id)
+      );
+      setHasUnsavedChanges(false);
+      return;
+    }
+    if (!hasUnsavedChanges) {
+      setCheckedStudentIds(
+        students.filter((s) => s.guru_wali_id === selectedGuruId).map((s) => s.id)
+      );
+    }
+  }, [selectedGuruId, students, hasUnsavedChanges]);
+
+  const isOwnedByOtherGuru = (st: WcStudent) =>
+    Boolean(st.guru_wali_id) &&
+    st.guru_wali_id !== selectedGuruId &&
+    validStaffIdSet.has(st.guru_wali_id!);
 
   const classOptions = useMemo(() => {
     const set = new Set<string>();
@@ -120,13 +146,15 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
 
   const toggleStudent = (id: string) => {
     const target = students.find((s) => s.id === id);
-    if (!isAdmin && target?.guru_wali_id && target.guru_wali_id !== selectedGuruId) {
-      setNotice(
+    if (!isAdmin && target && isOwnedByOtherGuru(target)) {
+      setErrorMsg(
         `Murid "${target.nama_lengkap}" sedang dibimbing oleh ${target.guru_wali_nama || 'Guru Wali lain'}. Hanya Admin yang dapat memindahkan perwalian.`
       );
       return;
     }
     setNotice('');
+    setErrorMsg('');
+    setHasUnsavedChanges(true);
     setCheckedStudentIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
@@ -134,9 +162,11 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
 
   const selectAllVisible = () => {
     setNotice('');
+    setErrorMsg('');
+    setHasUnsavedChanges(true);
     const next = new Set(checkedStudentIds);
     filteredStudents.forEach((s) => {
-      if (!isAdmin && s.guru_wali_id && s.guru_wali_id !== selectedGuruId) return;
+      if (!isAdmin && isOwnedByOtherGuru(s)) return;
       next.add(s.id);
     });
     setCheckedStudentIds(Array.from(next));
@@ -144,62 +174,83 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
 
   const clearVisible = () => {
     setNotice('');
+    setErrorMsg('');
+    setHasUnsavedChanges(true);
     const visibleSet = new Set(filteredStudents.map((s) => s.id));
     setCheckedStudentIds((prev) => prev.filter((id) => !visibleSet.has(id)));
   };
+
+  const pendingChanges = useMemo(() => {
+    if (!selectedGuru) return [];
+    const selectedSet = new Set(checkedStudentIds);
+    const changes: { student: WcStudent; nextGuruId: string; nextGuruNama: string; action: 'add' | 'remove' }[] = [];
+
+    students.forEach((st) => {
+      const ownedByOther =
+        Boolean(st.guru_wali_id) &&
+        st.guru_wali_id !== selectedGuru.id &&
+        validStaffIdSet.has(st.guru_wali_id!);
+      if (!isAdmin && ownedByOther) return;
+
+      const shouldBeAssigned = selectedSet.has(st.id);
+      const currentlyAssignedToSelected = st.guru_wali_id === selectedGuru.id;
+
+      if (shouldBeAssigned && !currentlyAssignedToSelected) {
+        changes.push({
+          student: st,
+          nextGuruId: selectedGuru.id,
+          nextGuruNama: selectedGuru.nama,
+          action: 'add',
+        });
+      } else if (!shouldBeAssigned && currentlyAssignedToSelected) {
+        changes.push({
+          student: st,
+          nextGuruId: '',
+          nextGuruNama: '',
+          action: 'remove',
+        });
+      }
+    });
+
+    return changes;
+  }, [students, checkedStudentIds, selectedGuru, isAdmin, validStaffIdSet]);
 
   const handleSaveBatch = async () => {
     if (!selectedGuru) return;
     setSavingBatch(true);
     setNotice('');
+    setErrorMsg('');
     try {
       const now = new Date().toISOString();
-      const selectedSet = new Set(checkedStudentIds);
-      const batch = writeBatch(db);
-      let changedCount = 0;
-
-      students.forEach((st) => {
-        const ownedByOtherGuru = Boolean(st.guru_wali_id) && st.guru_wali_id !== selectedGuru.id;
-        if (!isAdmin && ownedByOtherGuru) return;
-
-        const shouldBeAssigned = selectedSet.has(st.id);
-        const currentlyAssignedToSelected = st.guru_wali_id === selectedGuru.id;
-
-        if (shouldBeAssigned && !currentlyAssignedToSelected) {
-          batch.set(
-            doc(db, COLLECTIONS.students, st.id),
-            sanitizeStudentForFirestore({
-              ...st,
-              guru_wali_id: selectedGuru.id,
-              guru_wali_nama: selectedGuru.nama,
-              updated_at: now,
-            })
-          );
-          changedCount += 1;
-        } else if (!shouldBeAssigned && currentlyAssignedToSelected) {
-          batch.set(
-            doc(db, COLLECTIONS.students, st.id),
-            sanitizeStudentForFirestore({
-              ...st,
-              guru_wali_id: '',
-              guru_wali_nama: '',
-              updated_at: now,
-            })
-          );
-          changedCount += 1;
-        }
-      });
-
-      if (changedCount > 0) {
-        await batch.commit();
-        setNotice(
-          `Penetapan perwalian untuk ${selectedGuru.nama} berhasil disimpan (${selectedSet.size} murid dampingan).`
-        );
-      } else {
+      if (pendingChanges.length === 0) {
+        setHasUnsavedChanges(false);
         setNotice(`Tidak ada perubahan penetapan untuk ${selectedGuru.nama}.`);
+        return;
       }
+
+      for (let i = 0; i < pendingChanges.length; i += MAX_BATCH_OPS) {
+        const chunk = pendingChanges.slice(i, i + MAX_BATCH_OPS);
+        const batch = writeBatch(db);
+        chunk.forEach((item) => {
+          batch.update(doc(db, COLLECTIONS.students, item.student.id), {
+            guru_wali_id: item.nextGuruId.slice(0, 128),
+            guru_wali_nama: item.nextGuruNama.slice(0, 160),
+            updated_at: now,
+          });
+        });
+        await batch.commit();
+      }
+
+      const addedCount = pendingChanges.filter((c) => c.action === 'add').length;
+      const removedCount = pendingChanges.filter((c) => c.action === 'remove').length;
+      setHasUnsavedChanges(false);
+      setNotice(
+        `Penetapan perwalian untuk ${selectedGuru.nama} berhasil disimpan (${checkedStudentIds.length} murid dampingan${addedCount ? `, +${addedCount} ditambah` : ''}${removedCount ? `, -${removedCount} dilepas` : ''}).`
+      );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, COLLECTIONS.students);
+      console.error('Gagal menyimpan penetapan perwalian:', err);
+      const detail = err instanceof Error ? err.message : String(err);
+      setErrorMsg(`Gagal menyimpan siswa perwalian: ${detail}`);
     } finally {
       setSavingBatch(false);
     }
@@ -210,19 +261,18 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
     if (!targetStudent) return;
     setUpdatingSingleId(studentId);
     setNotice('');
+    setErrorMsg('');
     try {
       const guru = guruList.find((g) => g.id === guruId) ?? users.find((u) => u.id === guruId);
-      await setDoc(
-        doc(db, COLLECTIONS.students, studentId),
-        sanitizeStudentForFirestore({
-          ...targetStudent,
-          guru_wali_id: guru ? guru.id : '',
-          guru_wali_nama: guru ? guru.nama : '',
-          updated_at: new Date().toISOString(),
-        })
-      );
+      await updateDoc(doc(db, COLLECTIONS.students, studentId), {
+        guru_wali_id: (guru ? guru.id : '').slice(0, 128),
+        guru_wali_nama: (guru ? guru.nama : '').slice(0, 160),
+        updated_at: new Date().toISOString(),
+      });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `${COLLECTIONS.students}/${studentId}`);
+      console.error('Gagal mengubah guru wali murid:', err);
+      const detail = err instanceof Error ? err.message : String(err);
+      setErrorMsg(`Gagal mengubah guru wali untuk ${targetStudent.nama_lengkap}: ${detail}`);
     } finally {
       setUpdatingSingleId(null);
     }
@@ -273,6 +323,13 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
           </div>
         )}
 
+        {errorMsg && (
+          <div className="px-4 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs text-rose-700 dark:text-rose-300 font-medium flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{errorMsg}</span>
+          </div>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
           {/* Left: Guru Wali Picker */}
           <div className="space-y-2.5">
@@ -295,6 +352,7 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
                       onClick={() => {
                         setSelectedGuruId(g.id);
                         setNotice('');
+                        setErrorMsg('');
                       }}
                       className={`w-full text-left p-3.5 rounded-xl border transition-all cursor-pointer ${
                         active
@@ -349,6 +407,11 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
                 </p>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400">
                   {checkedStudentIds.length} siswa dipilih untuk guru ini
+                  {pendingChanges.length > 0 && (
+                    <span className="ml-2 font-semibold text-amber-600 dark:text-amber-400">
+                      · {pendingChanges.length} perubahan belum disimpan
+                    </span>
+                  )}
                 </p>
               </div>
 
@@ -363,7 +426,11 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
                 ) : (
                   <Save className="w-3.5 h-3.5" />
                 )}
-                <span>Simpan Pemilihan Perwalian</span>
+                <span>
+                  {pendingChanges.length > 0
+                    ? `Simpan Pemilihan Perwalian (${pendingChanges.length})`
+                    : 'Simpan Pemilihan Perwalian'}
+                </span>
               </button>
             </div>
 
@@ -430,7 +497,9 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
               {filteredStudents.map((st) => {
                 const checked = checkedStudentIds.includes(st.id);
                 const otherGuru =
-                  st.guru_wali_id && st.guru_wali_id !== selectedGuruId
+                  st.guru_wali_id &&
+                  st.guru_wali_id !== selectedGuruId &&
+                  validStaffIdSet.has(st.guru_wali_id)
                     ? st.guru_wali_nama || 'Guru Lain'
                     : '';
                 const lockedByOtherGuru = !isAdmin && Boolean(otherGuru);
@@ -584,23 +653,21 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
     setError('');
     setNotice('');
     try {
-      const batch = writeBatch(db);
+      const targets = students.filter((s) => activeChecked.includes(s.id));
       const now = new Date().toISOString();
-      students
-        .filter((s) => activeChecked.includes(s.id))
-        .forEach((st) => {
-          batch.set(
-            doc(db, COLLECTIONS.students, st.id),
-            sanitizeStudentForFirestore({
-              ...st,
-              guru_wali_id: '',
-              guru_wali_nama: '',
-              updated_at: now,
-            })
-          );
+      for (let i = 0; i < targets.length; i += MAX_BATCH_OPS) {
+        const chunk = targets.slice(i, i + MAX_BATCH_OPS);
+        const batch = writeBatch(db);
+        chunk.forEach((st) => {
+          batch.update(doc(db, COLLECTIONS.students, st.id), {
+            guru_wali_id: '',
+            guru_wali_nama: '',
+            updated_at: now,
+          });
         });
-      await batch.commit();
-      setNotice(`Penetapan Guru Wali untuk ${activeChecked.length} murid berhasil dikosongkan.`);
+        await batch.commit();
+      }
+      setNotice(`Penetapan Guru Wali untuk ${targets.length} murid berhasil dikosongkan.`);
       setCheckedIds([]);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal memperbarui penetapan Guru Wali.');
@@ -654,9 +721,8 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
     setNotice('');
     try {
       const rows = await importRecordsFromFile(file);
-      const batch = writeBatch(db);
       const now = new Date().toISOString();
-      let updated = 0;
+      const updates: { id: string; guruId: string; guruNama: string }[] = [];
 
       rows.forEach((row) => {
         const nis = pickAssignCell(row, 'NIS');
@@ -672,23 +738,29 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
         const guru = guruList.find(
           (g) => g.nama.trim().toLowerCase() === guruName.toLowerCase()
         );
-        batch.set(
-          doc(db, COLLECTIONS.students, st.id),
-          sanitizeStudentForFirestore({
-            ...st,
-            guru_wali_id: guru ? guru.id : '',
-            guru_wali_nama: guru ? guru.nama : guruName,
-            updated_at: now,
-          })
-        );
-        updated += 1;
+        updates.push({
+          id: st.id,
+          guruId: (guru ? guru.id : '').slice(0, 128),
+          guruNama: (guru ? guru.nama : guruName).slice(0, 160),
+        });
       });
 
-      if (updated === 0) {
+      if (updates.length === 0) {
         throw new Error('Tidak ada data murid yang cocok pada file penetapan Guru Wali.');
       }
-      await batch.commit();
-      setNotice(`Berhasil memperbarui penetapan Guru Wali untuk ${updated} murid.`);
+      for (let i = 0; i < updates.length; i += MAX_BATCH_OPS) {
+        const chunk = updates.slice(i, i + MAX_BATCH_OPS);
+        const batch = writeBatch(db);
+        chunk.forEach((u) => {
+          batch.update(doc(db, COLLECTIONS.students, u.id), {
+            guru_wali_id: u.guruId,
+            guru_wali_nama: u.guruNama,
+            updated_at: now,
+          });
+        });
+        await batch.commit();
+      }
+      setNotice(`Berhasil memperbarui penetapan Guru Wali untuk ${updates.length} murid.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Gagal mengimpor penetapan Guru Wali.');
     }

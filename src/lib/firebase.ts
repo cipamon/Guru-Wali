@@ -1,7 +1,7 @@
 import { initializeApp } from 'firebase/app';
 import { getAuth } from 'firebase/auth';
 import {
-  getFirestore,
+  initializeFirestore,
   doc,
   getDocFromServer,
   collection,
@@ -11,8 +11,13 @@ import {
 import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   BkDetail,
+  CoverConfig,
+  CoverElementKey,
+  CoverElementTransform,
+  CoverFontChoice,
   FontFamilyChoice,
   PerwalianIndukData,
+  SignatureImageTransform,
   UserRole,
   WcAnnouncement,
   WcAppConfig,
@@ -24,7 +29,11 @@ import type {
 } from '../types/waliconnect';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = initializeFirestore(
+  app,
+  { experimentalForceLongPolling: true },
+  firebaseConfig.firestoreDatabaseId
+);
 export const auth = getAuth(app);
 
 export const APP_ID = 'waliconnect-pro';
@@ -97,7 +106,16 @@ export async function testConnection(): Promise<boolean> {
     return true;
   } catch (error) {
     if (error instanceof Error && error.message.includes('the client is offline')) {
-      console.error('Koneksi Firestore offline. Periksa konfigurasi Firebase Anda.');
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      try {
+        await getDocFromServer(doc(db, 'test', 'connection'));
+        return true;
+      } catch (retryError) {
+        if (retryError instanceof Error && retryError.message.includes('the client is offline')) {
+          console.warn('Koneksi Firestore sedang offline. Mencoba menyambung kembali...');
+        }
+        return false;
+      }
     }
     return false;
   }
@@ -113,12 +131,119 @@ export function docRef(path: string, id: string) {
 
 export const DEFAULT_LOGO_URL = '/src/assets/images/logo_tut_wuri_sekolah_1795497577574.jpg';
 
+export const DEFAULT_COVER_CONFIG: CoverConfig = {
+  style: 'modern_ornament',
+  font_family: 'rounded',
+  show_logos: true,
+  logo_layout: 'dual_center',
+  logo_size: 88,
+  logo_gap: 20,
+  title_top: 'BUKU JURNAL',
+  title_top_size: 36,
+  title_main: 'GURU WALI',
+  title_main_size: 48,
+  title_color: '#0f172a',
+  show_divider: true,
+  divider_width: 220,
+  divider_height: 5,
+  accent_color: '#7c22a8',
+  secondary_color: '#facc15',
+  subtitle_line1: 'REFLEKSI DAN PENDAMPINGAN',
+  subtitle_size: 16,
+  year_mode: 'auto',
+  year_text: 'Tahun Ajaran 2025–2026',
+  year_size: 17,
+  badge_mode: 'auto_user',
+  badge_text: 'Dra. Ratna Sari Dewi, M.Pd.',
+  badge_subtext: '',
+  badge_bg_color: '#dfc7f7',
+  badge_text_color: '#0f172a',
+  badge_size: 17,
+  badge_width: 76,
+  show_student_meta: false,
+  show_decorations: true,
+  footer_mode: 'from_kop',
+  footer_lines: [
+    'PEMERINTAH PROVINSI DAERAH KHUSUS JAKARTA',
+    'DINAS PENDIDIKAN',
+    'SMA NEGERI 1 JAYAKARTA',
+    'Jl. Pendidikan Raya No. 45, Menteng, Jakarta Pusat Kode Pos 10310 Telepon (021) 3190-4455',
+    'Laman www.sman1jayakarta.sch.id Surat Elektronik info@sman1jayakarta.sch.id',
+  ],
+  footer_size: 11,
+  footer_width: 86,
+  top_padding_mm: 18,
+  elements: {},
+};
+
+export function resolveCoverConfig(config?: Partial<WcPrintConfig> | null): CoverConfig {
+  const raw = (config?.cover_config || {}) as Partial<CoverConfig>;
+  return {
+    ...DEFAULT_COVER_CONFIG,
+    ...raw,
+    divider_height: raw.divider_height ?? DEFAULT_COVER_CONFIG.divider_height,
+    badge_width: raw.badge_width ?? DEFAULT_COVER_CONFIG.badge_width,
+    footer_width: raw.footer_width ?? DEFAULT_COVER_CONFIG.footer_width,
+    elements: raw.elements && typeof raw.elements === 'object' ? raw.elements : {},
+    footer_lines:
+      Array.isArray(raw.footer_lines) && raw.footer_lines.length > 0
+        ? raw.footer_lines
+        : DEFAULT_COVER_CONFIG.footer_lines,
+  };
+}
+
+export function resolveCoverDetails(
+  config: WcPrintConfig,
+  currentUser?: WcUser | null
+): {
+  cover: CoverConfig;
+  yearText: string;
+  badgeText: string;
+  footerLines: string[];
+} {
+  const cover = resolveCoverConfig(config);
+  const formattedTa = (config.tahun_ajaran || '').trim().replace(/\s*\/\s*/g, '–');
+  const yearText =
+    cover.year_mode === 'manual'
+      ? cover.year_text || ''
+      : formattedTa
+        ? `Tahun Ajaran ${formattedTa}`
+        : '';
+
+  let badgeText = '';
+  if (cover.badge_mode === 'manual') {
+    badgeText = cover.badge_text || '';
+  } else if (cover.badge_mode === 'auto_user') {
+    badgeText = currentUser?.nama?.trim() || config.nama_guru_wali?.trim() || cover.badge_text || '-';
+  }
+
+  let footerLines: string[] = [];
+  if (cover.footer_mode === 'manual') {
+    footerLines = (cover.footer_lines || []).map((l) => l.trim()).filter(Boolean);
+  } else {
+    const kopTexts = (config.kop_lines || [])
+      .slice(0, 5)
+      .map((l) => (l.text || '').trim())
+      .filter(Boolean);
+    footerLines = kopTexts.length > 0 ? kopTexts : [config.nama_sekolah].filter(Boolean);
+  }
+
+  return { cover, yearText, badgeText, footerLines };
+}
+
 export const DEFAULT_PRINT_CONFIG: WcPrintConfig = {
   tahun_ajaran: '2025 / 2026',
   tempat_tanggal: 'Jakarta, 24 November 2025',
   kota_cetak: 'Jakarta',
   tanggal_cetak_mode: 'auto',
   ttd_kanan_mode: 'auto_user',
+  ttd_kepsek_url: '',
+  ttd_guru_url: '',
+  stempel_kepsek_url: '',
+  ttd_show_images: true,
+  ttd_show_kepsek: true,
+  ttd_show_guru: true,
+  ttd_show_stempel: true,
   logo_kiri: DEFAULT_LOGO_URL,
   logo_kanan: DEFAULT_LOGO_URL,
   logo_kiri_size: 64,
@@ -202,6 +327,9 @@ export const DEFAULT_PRINT_CONFIG: WcPrintConfig = {
     { id: 'r3', text: 'Dra. Ratna Sari Dewi, M.Pd.', bold: true, underline: true, spacerBefore: true },
     { id: 'r4', text: 'NIP. 197804122005012008', bold: false, underline: false },
   ],
+  ttd_kepsek_transform: { x: 0, y: 0, scale: 1 },
+  ttd_guru_transform: { x: 0, y: 0, scale: 1 },
+  stempel_kepsek_transform: { x: -28, y: 0, scale: 1 },
   orientations: {
     sampul: 'portrait',
     sop: 'portrait',
@@ -231,7 +359,11 @@ export const DEFAULT_PRINT_CONFIG: WcPrintConfig = {
       { id: 'ls-r3', text: 'Dra. Ratna Sari Dewi, M.Pd.', bold: true, underline: true, spacerBefore: true },
       { id: 'ls-r4', text: 'NIP. 197804122005012008', bold: false, underline: false },
     ],
+    ttd_kepsek_transform: { x: 0, y: 0, scale: 1 },
+    ttd_guru_transform: { x: 0, y: 0, scale: 1 },
+    stempel_kepsek_transform: { x: -28, y: 0, scale: 1 },
   },
+  cover_config: DEFAULT_COVER_CONFIG,
 };
 
 export function createEmptyBkDetail(): BkDetail {
@@ -1115,6 +1247,7 @@ export function sanitizeUserForFirestore(u: WcUser): WcUser {
   const linked = clampStr(u.linked_student_id, 128).trim();
   const jabatan = clampStr(u.jabatan, 160).trim();
   const foto = clampStr(u.foto_url, 600000).trim();
+  const ttd = clampStr(u.ttd_url, 260000).trim();
   const createdAt = clampStr(u.created_at, 64).trim();
   return {
     id: sanitizeSafeId(u.id, 'usr'),
@@ -1125,6 +1258,7 @@ export function sanitizeUserForFirestore(u: WcUser): WcUser {
     ...(linked ? { linked_student_id: linked } : {}),
     ...(jabatan ? { jabatan } : {}),
     ...(foto ? { foto_url: foto } : {}),
+    ...(ttd ? { ttd_url: ttd } : {}),
     ...(createdAt ? { created_at: createdAt } : {}),
   };
 }
@@ -1255,12 +1389,28 @@ export function sanitizePrintConfigForFirestore(cfg: WcPrintConfig): WcPrintConf
   const sanitizeFont = (val: unknown, fallback: FontFamilyChoice): FontFamilyChoice =>
     validFonts.includes(val as FontFamilyChoice) ? (val as FontFamilyChoice) : fallback;
 
+  const cleanSigTransform = (raw: unknown, defaultX = 0): SignatureImageTransform => {
+    const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<SignatureImageTransform>;
+    return {
+      x: Math.min(650, Math.max(-650, Math.round(finiteOr(obj.x, defaultX)))),
+      y: Math.min(600, Math.max(-600, Math.round(finiteOr(obj.y, 0)))),
+      scale: Math.min(4.5, Math.max(0.2, Number(finiteOr(obj.scale, 1).toFixed(2)))),
+    };
+  };
+
   const result: WcPrintConfig = {
     tahun_ajaran: clampStr(cfg.tahun_ajaran, 64, DEFAULT_PRINT_CONFIG.tahun_ajaran),
     tempat_tanggal: clampStr(cfg.tempat_tanggal, 160, DEFAULT_PRINT_CONFIG.tempat_tanggal),
     kota_cetak: clampStr(cfg.kota_cetak, 100, DEFAULT_PRINT_CONFIG.kota_cetak || ''),
     tanggal_cetak_mode: cfg.tanggal_cetak_mode === 'manual' ? 'manual' : 'auto',
     ttd_kanan_mode: cfg.ttd_kanan_mode === 'manual' ? 'manual' : 'auto_user',
+    ttd_kepsek_url: clampStr(cfg.ttd_kepsek_url, 260000).trim(),
+    ttd_guru_url: clampStr(cfg.ttd_guru_url, 260000).trim(),
+    stempel_kepsek_url: clampStr(cfg.stempel_kepsek_url, 260000).trim(),
+    ttd_show_images: cfg.ttd_show_images !== false,
+    ttd_show_kepsek: cfg.ttd_show_kepsek !== false,
+    ttd_show_guru: cfg.ttd_show_guru !== false,
+    ttd_show_stempel: cfg.ttd_show_stempel !== false,
     logo_kiri: clampStr(cfg.logo_kiri, 600000, DEFAULT_LOGO_URL),
     logo_kanan: clampStr(cfg.logo_kanan, 600000, DEFAULT_LOGO_URL),
     logo_kiri_size: clampLogo(cfg.logo_kiri_size, 64),
@@ -1284,6 +1434,9 @@ export function sanitizePrintConfigForFirestore(cfg: WcPrintConfig): WcPrintConf
     ttd_align: validTtdAlign(cfg.ttd_align),
     ttd_left_rows: cleanRows(cfg.ttd_left_rows),
     ttd_right_rows: cleanRows(cfg.ttd_right_rows),
+    ttd_kepsek_transform: cleanSigTransform(cfg.ttd_kepsek_transform),
+    ttd_guru_transform: cleanSigTransform(cfg.ttd_guru_transform),
+    stempel_kepsek_transform: cleanSigTransform(cfg.stempel_kepsek_transform, -28),
     nama_sekolah: clampStr(cfg.nama_sekolah, 200, DEFAULT_PRINT_CONFIG.nama_sekolah),
     nama_guru_wali: clampStr(cfg.nama_guru_wali, 160),
     nip_guru_wali: clampStr(cfg.nip_guru_wali, 64),
@@ -1303,8 +1456,108 @@ export function sanitizePrintConfigForFirestore(cfg: WcPrintConfig): WcPrintConf
       ttd_align: validTtdAlign(cfg.ttd_landscape.ttd_align),
       ttd_left_rows: cleanRows(cfg.ttd_landscape.ttd_left_rows),
       ttd_right_rows: cleanRows(cfg.ttd_landscape.ttd_right_rows),
+      ttd_kepsek_transform: cleanSigTransform(cfg.ttd_landscape.ttd_kepsek_transform),
+      ttd_guru_transform: cleanSigTransform(cfg.ttd_landscape.ttd_guru_transform),
+      stempel_kepsek_transform: cleanSigTransform(cfg.ttd_landscape.stempel_kepsek_transform, -28),
     };
   }
+
+  const validCoverFonts: CoverFontChoice[] = [
+    'rounded',
+    'nunito',
+    'jakarta',
+    'times',
+    'arial',
+    'georgia',
+    'calibri',
+  ];
+  const sanitizeHex = (val: unknown, fallback: string): string => {
+    const s = typeof val === 'string' ? val.trim() : '';
+    return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : fallback;
+  };
+  const rawCover = (cfg.cover_config && typeof cfg.cover_config === 'object'
+    ? cfg.cover_config
+    : DEFAULT_COVER_CONFIG) as Partial<CoverConfig>;
+
+  const validElementKeys: CoverElementKey[] = [
+    'logos',
+    'title',
+    'divider',
+    'subtitle',
+    'badge',
+    'student_meta',
+    'footer',
+    'ornament_left',
+    'ornament_right',
+  ];
+  const cleanElements: Partial<Record<CoverElementKey, CoverElementTransform>> = {};
+  if (rawCover.elements && typeof rawCover.elements === 'object') {
+    for (const k of validElementKeys) {
+      const tr = (rawCover.elements as Record<string, unknown>)[k] as
+        | Partial<CoverElementTransform>
+        | undefined;
+      if (tr && typeof tr === 'object') {
+        cleanElements[k] = {
+          x: Math.min(1400, Math.max(-1400, Math.round(finiteOr(tr.x, 0)))),
+          y: Math.min(1400, Math.max(-1400, Math.round(finiteOr(tr.y, 0)))),
+          scale: Math.min(4.0, Math.max(0.15, Number(finiteOr(tr.scale, 1).toFixed(2)))),
+          rotate: Math.min(180, Math.max(-180, Math.round(finiteOr(tr.rotate, 0)))),
+        };
+      }
+    }
+  }
+
+  result.cover_config = {
+    style: rawCover.style === 'classic_formal' ? 'classic_formal' : 'modern_ornament',
+    font_family: validCoverFonts.includes(rawCover.font_family as CoverFontChoice)
+      ? (rawCover.font_family as CoverFontChoice)
+      : DEFAULT_COVER_CONFIG.font_family,
+    show_logos: rawCover.show_logos !== undefined ? Boolean(rawCover.show_logos) : DEFAULT_COVER_CONFIG.show_logos,
+    logo_layout:
+      rawCover.logo_layout === 'left_only' || rawCover.logo_layout === 'right_only'
+        ? rawCover.logo_layout
+        : 'dual_center',
+    logo_size: Math.min(180, Math.max(36, Math.round(finiteOr(rawCover.logo_size, DEFAULT_COVER_CONFIG.logo_size)))),
+    logo_gap: Math.min(80, Math.max(4, Math.round(finiteOr(rawCover.logo_gap, DEFAULT_COVER_CONFIG.logo_gap)))),
+    title_top: clampStr(rawCover.title_top, 120, DEFAULT_COVER_CONFIG.title_top),
+    title_top_size: Math.min(60, Math.max(12, Math.round(finiteOr(rawCover.title_top_size, DEFAULT_COVER_CONFIG.title_top_size)))),
+    title_main: clampStr(rawCover.title_main, 120, DEFAULT_COVER_CONFIG.title_main),
+    title_main_size: Math.min(72, Math.max(16, Math.round(finiteOr(rawCover.title_main_size, DEFAULT_COVER_CONFIG.title_main_size)))),
+    title_color: sanitizeHex(rawCover.title_color, DEFAULT_COVER_CONFIG.title_color),
+    show_divider: rawCover.show_divider !== undefined ? Boolean(rawCover.show_divider) : DEFAULT_COVER_CONFIG.show_divider,
+    divider_width: Math.min(540, Math.max(30, Math.round(finiteOr(rawCover.divider_width, DEFAULT_COVER_CONFIG.divider_width)))),
+    divider_height: Math.min(14, Math.max(2, Math.round(finiteOr(rawCover.divider_height, DEFAULT_COVER_CONFIG.divider_height ?? 5)))),
+    accent_color: sanitizeHex(rawCover.accent_color, DEFAULT_COVER_CONFIG.accent_color),
+    secondary_color: sanitizeHex(rawCover.secondary_color, DEFAULT_COVER_CONFIG.secondary_color),
+    subtitle_line1: clampStr(rawCover.subtitle_line1, 200, DEFAULT_COVER_CONFIG.subtitle_line1),
+    subtitle_size: Math.min(32, Math.max(9, Math.round(finiteOr(rawCover.subtitle_size, DEFAULT_COVER_CONFIG.subtitle_size)))),
+    year_mode: rawCover.year_mode === 'manual' ? 'manual' : 'auto',
+    year_text: clampStr(rawCover.year_text, 120, DEFAULT_COVER_CONFIG.year_text),
+    year_size: Math.min(32, Math.max(9, Math.round(finiteOr(rawCover.year_size, DEFAULT_COVER_CONFIG.year_size)))),
+    badge_mode:
+      rawCover.badge_mode === 'manual' || rawCover.badge_mode === 'hidden'
+        ? rawCover.badge_mode
+        : 'auto_user',
+    badge_text: clampStr(rawCover.badge_text, 160, DEFAULT_COVER_CONFIG.badge_text),
+    badge_subtext: clampStr(rawCover.badge_subtext, 160, DEFAULT_COVER_CONFIG.badge_subtext),
+    badge_bg_color: sanitizeHex(rawCover.badge_bg_color, DEFAULT_COVER_CONFIG.badge_bg_color),
+    badge_text_color: sanitizeHex(rawCover.badge_text_color, DEFAULT_COVER_CONFIG.badge_text_color),
+    badge_size: Math.min(32, Math.max(10, Math.round(finiteOr(rawCover.badge_size, DEFAULT_COVER_CONFIG.badge_size)))),
+    badge_width: Math.min(96, Math.max(25, Math.round(finiteOr(rawCover.badge_width, DEFAULT_COVER_CONFIG.badge_width ?? 76)))),
+    show_student_meta: Boolean(rawCover.show_student_meta),
+    show_decorations:
+      rawCover.show_decorations !== undefined
+        ? Boolean(rawCover.show_decorations)
+        : DEFAULT_COVER_CONFIG.show_decorations,
+    footer_mode: rawCover.footer_mode === 'manual' ? 'manual' : 'from_kop',
+    footer_lines: Array.isArray(rawCover.footer_lines)
+      ? rawCover.footer_lines.slice(0, 10).map((l) => clampStr(l, 240))
+      : DEFAULT_COVER_CONFIG.footer_lines,
+    footer_size: Math.min(20, Math.max(7, Math.round(finiteOr(rawCover.footer_size, DEFAULT_COVER_CONFIG.footer_size)))),
+    footer_width: Math.min(96, Math.max(30, Math.round(finiteOr(rawCover.footer_width, DEFAULT_COVER_CONFIG.footer_width ?? 86)))),
+    top_padding_mm: Math.min(50, Math.max(6, Math.round(finiteOr(rawCover.top_padding_mm, DEFAULT_COVER_CONFIG.top_padding_mm)))),
+    elements: cleanElements,
+  };
 
   return result;
 }

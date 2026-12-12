@@ -39,6 +39,18 @@ import {
   Check,
   X,
   Info,
+  BookOpen,
+  Palette,
+  RotateCcw,
+  Move,
+  Crosshair,
+  ArrowLeft,
+  ArrowRight,
+  RotateCw,
+  Eye,
+  EyeOff,
+  PenTool,
+  Stamp,
 } from 'lucide-react';
 import {
   formatShortIdDate,
@@ -51,11 +63,16 @@ import { doc, setDoc } from 'firebase/firestore';
 import {
   COLLECTIONS,
   db,
+  DEFAULT_COVER_CONFIG,
   DEFAULT_PRINT_CONFIG,
+  resolveCoverConfig,
+  resolveCoverDetails,
+  sanitizePrintConfigForFirestore,
   sanitizeStudentForFirestore,
+  sanitizeUserForFirestore,
   savePrintConfig,
 } from '../lib/firebase';
-import { calcAttendancePct, compressImageFile } from '../lib/imageUtils';
+import { calcAttendancePct, compressImageFile, compressSignatureFile } from '../lib/imageUtils';
 import { SmartPhoto } from './SmartPhoto';
 import {
   EVALUASI_PERIODES,
@@ -75,14 +92,20 @@ import {
   resolvePrintTempatTanggal,
   resolveSignatureColumns,
   type MultiStudentOrderMode,
+  type PrintExportGuruBundle,
 } from '../lib/docExportImport';
 import type {
+  CoverConfig,
+  CoverElementKey,
+  CoverElementTransform,
+  CoverFontChoice,
   EvaluasiPeriode,
   FontFamilyChoice,
   KopLine,
   PaperOrientation,
   PrintDocumentType,
   SheetKey,
+  SignatureImageTransform,
   SignatureRow,
   SignatureSettings,
   WcLog,
@@ -90,6 +113,92 @@ import type {
   WcStudent,
   WcUser,
 } from '../types/waliconnect';
+
+const COVER_ELEMENT_META: {
+  key: CoverElementKey;
+  label: string;
+  hasScale?: boolean;
+  hasRotate?: boolean;
+}[] = [
+  { key: 'logos', label: 'Logo Atas', hasScale: true },
+  { key: 'title', label: 'Judul Sampul', hasScale: true },
+  { key: 'divider', label: 'Garis Pembatas', hasScale: true },
+  { key: 'subtitle', label: 'Subjudul & Tahun', hasScale: true },
+  { key: 'badge', label: 'Pill Nama Guru/User', hasScale: true },
+  { key: 'student_meta', label: 'Kotak Info Murid', hasScale: true },
+  { key: 'footer', label: 'Teks Instansi Bawah', hasScale: true },
+  { key: 'ornament_left', label: 'Ornamen Kiri Bawah', hasScale: true, hasRotate: true },
+  { key: 'ornament_right', label: 'Ornamen Kanan Bawah', hasScale: true, hasRotate: true },
+];
+
+const COVER_FONT_OPTIONS: { value: CoverFontChoice; label: string; stack: string }[] = [
+  { value: 'rounded', label: 'Bulat Modern (Fredoka)', stack: "'Fredoka', 'Nunito', 'Plus Jakarta Sans', sans-serif" },
+  { value: 'nunito', label: 'Nunito (Lembut & Rapi)', stack: "'Nunito', 'Plus Jakarta Sans', sans-serif" },
+  { value: 'jakarta', label: 'Plus Jakarta Sans', stack: "'Plus Jakarta Sans', Arial, sans-serif" },
+  { value: 'times', label: 'Times New Roman (Resmi)', stack: "'Times New Roman', 'Noto Serif', Times, serif" },
+  { value: 'arial', label: 'Arial', stack: 'Arial, Helvetica, sans-serif' },
+  { value: 'georgia', label: 'Georgia', stack: "Georgia, 'Noto Serif', serif" },
+  { value: 'calibri', label: 'Calibri', stack: "Calibri, 'Segoe UI', Arial, sans-serif" },
+];
+
+const resolveCoverFontStack = (font?: CoverFontChoice): string =>
+  COVER_FONT_OPTIONS.find((f) => f.value === (font || 'rounded'))?.stack ?? COVER_FONT_OPTIONS[0].stack;
+
+const COVER_COLOR_PRESETS: {
+  id: string;
+  label: string;
+  accent: string;
+  secondary: string;
+  pillBg: string;
+  pillText: string;
+  titleColor: string;
+}[] = [
+  {
+    id: 'ungu_emas',
+    label: 'Ungu & Emas',
+    accent: '#7c22a8',
+    secondary: '#facc15',
+    pillBg: '#dfc7f7',
+    pillText: '#0f172a',
+    titleColor: '#0f172a',
+  },
+  {
+    id: 'biru_emas',
+    label: 'Biru & Emas',
+    accent: '#1d4ed8',
+    secondary: '#f59e0b',
+    pillBg: '#dbeafe',
+    pillText: '#0f172a',
+    titleColor: '#0f172a',
+  },
+  {
+    id: 'zamrud',
+    label: 'Hijau Zamrud',
+    accent: '#047857',
+    secondary: '#facc15',
+    pillBg: '#d1fae5',
+    pillText: '#064e3b',
+    titleColor: '#0f172a',
+  },
+  {
+    id: 'marun',
+    label: 'Merah Marun',
+    accent: '#9f1239',
+    secondary: '#fbbf24',
+    pillBg: '#ffe4e6',
+    pillText: '#4c0519',
+    titleColor: '#0f172a',
+  },
+  {
+    id: 'monokrom',
+    label: 'Hitam Elegan',
+    accent: '#1e293b',
+    secondary: '#94a3b8',
+    pillBg: '#e2e8f0',
+    pillText: '#0f172a',
+    titleColor: '#0f172a',
+  },
+];
 
 const FONT_OPTIONS: { value: FontFamilyChoice; label: string; stack: string }[] = [
   { value: 'times', label: 'Times New Roman (Resmi)', stack: "'Times New Roman', 'Noto Serif', Times, serif" },
@@ -115,7 +224,15 @@ interface PrintSystemViewProps {
   students: WcStudent[];
   logs: WcLog[];
   currentUser?: WcUser | null;
+  users?: WcUser[];
+  onConfigSaved?: (saved: WcPrintConfig) => void;
 }
+
+const doesStudentBelongToGuru = (st: WcStudent, guru: WcUser): boolean => {
+  if (st.guru_wali_id) return st.guru_wali_id === guru.id;
+  const gName = (st.guru_wali_nama || '').trim().toLowerCase();
+  return Boolean(gName) && gName === guru.nama.trim().toLowerCase();
+};
 
 const DOC_OPTIONS: { id: PrintDocumentType; label: string }[] = [
   { id: 'paket_lengkap', label: '1. Paket Lengkap (Sampul + SOP + Lampiran A–E)' },
@@ -143,7 +260,26 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   students,
   logs,
   currentUser,
+  users = [],
+  onConfigSaved,
 }) => {
+  const isAdmin = currentUser?.role === 'Admin';
+  const guruWaliList = useMemo(() => {
+    const referencedIds = new Set(
+      students.map((s) => s.guru_wali_id).filter((id): id is string => Boolean(id))
+    );
+    return users
+      .filter((u) => u.role === 'Guru Wali' || (referencedIds.has(u.id) && u.role !== 'Siswa' && u.role !== 'Orang Tua'))
+      .sort((a, b) => a.nama.localeCompare(b.nama, 'id'));
+  }, [users, students]);
+
+  const [guruScopeMode, setGuruScopeMode] = useState<'selected_gurus' | 'all_school'>(() =>
+    currentUser?.role === 'Admin' ? 'selected_gurus' : 'all_school'
+  );
+  const [selectedGuruIds, setSelectedGuruIds] = useState<string[]>([]);
+  const [guruPickerOpen, setGuruPickerOpen] = useState(false);
+  const [guruSearchQuery, setGuruSearchQuery] = useState('');
+
   const [draft, setDraft] = useState<WcPrintConfig>(config || DEFAULT_PRINT_CONFIG);
   const [selectedDoc, setSelectedDoc] = useState<PrintDocumentType>('paket_lengkap');
   const [selectedStudentIds, setSelectedStudentIds] = useState<string[]>(() =>
@@ -166,6 +302,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   const [showExportStrip, setShowExportStrip] = useState(true);
   const [openSections, setOpenSections] = useState<{
     identitas: boolean;
+    sampul: boolean;
     font: boolean;
     orientasi: boolean;
     logo: boolean;
@@ -173,6 +310,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     ttd: boolean;
   }>({
     identitas: true,
+    sampul: true,
     font: true,
     orientasi: true,
     logo: true,
@@ -188,26 +326,74 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   const [savedNotice, setSavedNotice] = useState('');
   const [printError, setPrintError] = useState('');
   const [dragInfo, setDragInfo] = useState<{ side: 'left' | 'right'; index: number } | null>(null);
+  const [coverDragMode, setCoverDragMode] = useState<boolean>(true);
+  const [selectedCoverEl, setSelectedCoverEl] = useState<CoverElementKey | null>(null);
+  const [activeDragKey, setActiveDragKey] = useState<CoverElementKey | null>(null);
+  const [activeResizeKey, setActiveResizeKey] = useState<CoverElementKey | null>(null);
+  const [coverSnappedX, setCoverSnappedX] = useState<boolean>(false);
+  const coverDragRef = useRef<{
+    key: CoverElementKey;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+  const coverResizeRef = useRef<{
+    key: CoverElementKey;
+    handle: 'nw' | 'ne' | 'sw' | 'se' | 'e' | 'w';
+    startClientX: number;
+    startClientY: number;
+    origScale: number;
+    origWidthVal: number;
+    unscaledW: number;
+    unscaledH: number;
+  } | null>(null);
+  const [selectedSigRole, setSelectedSigRole] = useState<{
+    role: 'kepsek' | 'guru' | 'stempel';
+    orientation: PaperOrientation;
+  } | null>(null);
+  const [activeSigDrag, setActiveSigDrag] = useState<{
+    role: 'kepsek' | 'guru' | 'stempel';
+    orientation: PaperOrientation;
+  } | null>(null);
+  const [activeSigResize, setActiveSigResize] = useState<{
+    role: 'kepsek' | 'guru' | 'stempel';
+    orientation: PaperOrientation;
+  } | null>(null);
+  const [savingGuruSig, setSavingGuruSig] = useState(false);
+  const [syncSigTransformsBoth, setSyncSigTransformsBoth] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('wc_sync_sig_both');
+      return saved === null ? true : saved === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const syncSigBothRef = useRef<boolean>(syncSigTransformsBoth);
+  syncSigBothRef.current = syncSigTransformsBoth;
+  const prevIncomingConfigJsonRef = useRef<string>('');
+  const justFinishedCoverActionRef = useRef<number>(0);
+  const justFinishedSigActionRef = useRef<number>(0);
+  const sigDragRef = useRef<{
+    role: 'kepsek' | 'guru' | 'stempel';
+    orientation: PaperOrientation;
+    startClientX: number;
+    startClientY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+  const sigResizeRef = useRef<{
+    role: 'kepsek' | 'guru' | 'stempel';
+    orientation: PaperOrientation;
+    handle: 'nw' | 'ne' | 'sw' | 'se';
+    startClientX: number;
+    startClientY: number;
+    origScale: number;
+    unscaledW: number;
+    unscaledH: number;
+  } | null>(null);
   const printImportInputRef = useRef<HTMLInputElement | null>(null);
   const studentPickerRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    if (!studentPickerOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (studentPickerRef.current && !studentPickerRef.current.contains(e.target as Node)) {
-        setStudentPickerOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setStudentPickerOpen(false);
-    };
-    document.addEventListener('mousedown', onMouseDown);
-    document.addEventListener('keydown', onKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', onMouseDown);
-      document.removeEventListener('keydown', onKeyDown);
-    };
-  }, [studentPickerOpen]);
 
   const toggleSettingsPanel = () => {
     const nextShow = !showSettings;
@@ -223,11 +409,368 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   const setAllSections = (open: boolean) => {
     setOpenSections({
       identitas: open,
+      sampul: open,
       font: open,
       orientasi: open,
       logo: open,
       kop: open,
       ttd: open,
+    });
+  };
+
+  const currentCover = useMemo(() => resolveCoverConfig(draft), [draft]);
+
+  const updateCover = (patch: Partial<CoverConfig>) => {
+    setDraft((prev) => ({
+      ...prev,
+      cover_config: {
+        ...resolveCoverConfig(prev),
+        ...patch,
+      },
+    }));
+  };
+
+  const getCoverElTransform = (key: CoverElementKey): CoverElementTransform => {
+    const raw = currentCover.elements?.[key];
+    return {
+      x: Number.isFinite(raw?.x) ? Number(raw?.x) : 0,
+      y: Number.isFinite(raw?.y) ? Number(raw?.y) : 0,
+      scale: Number.isFinite(raw?.scale) ? Number(raw?.scale) : 1,
+      rotate: Number.isFinite(raw?.rotate) ? Number(raw?.rotate) : 0,
+    };
+  };
+
+  const updateCoverElTransform = (
+    key: CoverElementKey,
+    patch: Partial<CoverElementTransform>
+  ) => {
+    setDraft((prev) => {
+      const resolved = resolveCoverConfig(prev);
+      const prevEl = resolved.elements?.[key] ?? { x: 0, y: 0, scale: 1, rotate: 0 };
+      const nextEl: CoverElementTransform = {
+        x: Math.max(-1400, Math.min(1400, Math.round(patch.x ?? prevEl.x ?? 0))),
+        y: Math.max(-1400, Math.min(1400, Math.round(patch.y ?? prevEl.y ?? 0))),
+        scale: Math.max(
+          0.15,
+          Math.min(4.0, Number((patch.scale ?? prevEl.scale ?? 1).toFixed(2)))
+        ),
+        rotate: Math.max(-180, Math.min(180, Math.round(patch.rotate ?? prevEl.rotate ?? 0))),
+      };
+      return {
+        ...prev,
+        cover_config: {
+          ...resolved,
+          elements: {
+            ...(resolved.elements || {}),
+            [key]: nextEl,
+          },
+        },
+      };
+    });
+  };
+
+  const resetCoverElTransform = (key: CoverElementKey) => {
+    setDraft((prev) => {
+      const resolved = resolveCoverConfig(prev);
+      const nextMap = { ...(resolved.elements || {}) };
+      delete nextMap[key];
+      return {
+        ...prev,
+        cover_config: {
+          ...resolved,
+          elements: nextMap,
+        },
+      };
+    });
+  };
+
+  const resetAllCoverPositions = () => {
+    updateCover({ elements: {} });
+    setSelectedCoverEl(null);
+  };
+
+  const hasCustomCoverPositions = useMemo(() => {
+    const els = currentCover.elements || {};
+    return Object.values(els).some(
+      (t) =>
+        t &&
+        ((t.x ?? 0) !== 0 ||
+          (t.y ?? 0) !== 0 ||
+          Math.abs((t.scale ?? 1) - 1) > 0.005 ||
+          (t.rotate ?? 0) !== 0)
+    );
+  }, [currentCover.elements]);
+
+  useEffect(() => {
+    if (!activeDragKey) return;
+    const onPointerMove = (ev: PointerEvent) => {
+      const st = coverDragRef.current;
+      if (!st) return;
+      const zoomFactor = Math.max(0.25, previewZoom);
+      const dx = Math.round((ev.clientX - st.startClientX) / zoomFactor);
+      const dy = Math.round((ev.clientY - st.startClientY) / zoomFactor);
+      let nextX = Math.max(-1400, Math.min(1400, st.origX + dx));
+      const nextY = Math.max(-1400, Math.min(1400, st.origY + dy));
+      const isCenterable = st.key !== 'ornament_left' && st.key !== 'ornament_right';
+      if (isCenterable && Math.abs(nextX) <= 6) {
+        nextX = 0;
+        setCoverSnappedX(true);
+      } else {
+        setCoverSnappedX(false);
+      }
+      updateCoverElTransform(st.key, { x: nextX, y: nextY });
+    };
+    const stopDrag = () => {
+      justFinishedCoverActionRef.current = Date.now();
+      coverDragRef.current = null;
+      setActiveDragKey(null);
+      setCoverSnappedX(false);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', stopDrag);
+      window.removeEventListener('pointercancel', stopDrag);
+    };
+  }, [activeDragKey, previewZoom]);
+
+  useEffect(() => {
+    if (!activeResizeKey) return;
+    const onPointerMove = (ev: PointerEvent) => {
+      const st = coverResizeRef.current;
+      if (!st) return;
+      const zoomFactor = Math.max(0.25, previewZoom);
+      const dx = (ev.clientX - st.startClientX) / zoomFactor;
+      const dy = (ev.clientY - st.startClientY) / zoomFactor;
+      const dirX = st.handle.includes('e') ? 1 : st.handle.includes('w') ? -1 : 0;
+      const dirY = st.handle.includes('s') ? 1 : st.handle.includes('n') ? -1 : 0;
+
+      if (st.handle === 'e' || st.handle === 'w') {
+        const deltaW = dx * dirX * 2;
+        if (st.key === 'divider') {
+          updateCover({
+            divider_width: Math.min(540, Math.max(30, Math.round(st.origWidthVal + deltaW))),
+          });
+        } else if (st.key === 'badge') {
+          const pctDelta = (deltaW / 760) * 100;
+          updateCover({
+            badge_width: Math.min(96, Math.max(25, Math.round(st.origWidthVal + pctDelta))),
+          });
+        } else if (st.key === 'footer') {
+          const pctDelta = (deltaW / 760) * 100;
+          updateCover({
+            footer_width: Math.min(96, Math.max(30, Math.round(st.origWidthVal + pctDelta))),
+          });
+        }
+        return;
+      }
+
+      const delta = (dx * dirX + dy * dirY) / 2;
+      const isCornerAnchored = st.key === 'ornament_left' || st.key === 'ornament_right';
+      const baseDim = isCornerAnchored
+        ? Math.max(70, (st.unscaledW + st.unscaledH) / 2)
+        : Math.max(45, (st.unscaledW + st.unscaledH) / 4);
+      const nextScale = Math.max(
+        0.15,
+        Math.min(4.0, Number((st.origScale + delta / baseDim).toFixed(2)))
+      );
+      updateCoverElTransform(st.key, { scale: nextScale });
+    };
+    const stopResize = () => {
+      justFinishedCoverActionRef.current = Date.now();
+      coverResizeRef.current = null;
+      setActiveResizeKey(null);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', stopResize);
+    window.addEventListener('pointercancel', stopResize);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', stopResize);
+      window.removeEventListener('pointercancel', stopResize);
+    };
+  }, [activeResizeKey, previewZoom]);
+
+  const getSigImgTransform = (
+    role: 'kepsek' | 'guru' | 'stempel',
+    orientation: PaperOrientation
+  ): SignatureImageTransform => {
+    const sigCfg = getSignatureForOrientation(draft, orientation);
+    const raw =
+      role === 'kepsek'
+        ? sigCfg.ttd_kepsek_transform
+        : role === 'stempel'
+          ? sigCfg.stempel_kepsek_transform
+          : sigCfg.ttd_guru_transform;
+    const defaultX = role === 'stempel' ? -28 : 0;
+    return {
+      x: raw?.x ?? defaultX,
+      y: raw?.y ?? 0,
+      scale: raw?.scale ?? 1,
+    };
+  };
+
+  const updateSigImgTransform = (
+    role: 'kepsek' | 'guru' | 'stempel',
+    orientation: PaperOrientation,
+    patch: Partial<SignatureImageTransform>
+  ) => {
+    const key =
+      role === 'kepsek'
+        ? 'ttd_kepsek_transform'
+        : role === 'stempel'
+          ? 'stempel_kepsek_transform'
+          : 'ttd_guru_transform';
+    const defaultX = role === 'stempel' ? -28 : 0;
+    setDraft((p) => {
+      const curr = getSignatureForOrientation(p, orientation);
+      const prevT = (role === 'kepsek'
+        ? curr.ttd_kepsek_transform
+        : role === 'stempel'
+          ? curr.stempel_kepsek_transform
+          : curr.ttd_guru_transform) || { x: defaultX, y: 0, scale: 1 };
+      const nextT: SignatureImageTransform = {
+        x: Math.min(650, Math.max(-650, Math.round(patch.x ?? prevT.x ?? defaultX))),
+        y: Math.min(600, Math.max(-600, Math.round(patch.y ?? prevT.y ?? 0))),
+        scale: Math.min(
+          4.5,
+          Math.max(0.2, Number((patch.scale ?? prevT.scale ?? 1).toFixed(2)))
+        ),
+      };
+      if (syncSigBothRef.current) {
+        const currLandscape = getSignatureForOrientation(p, 'landscape');
+        return {
+          ...p,
+          [key]: nextT,
+          ttd_landscape: {
+            ...currLandscape,
+            [key]: nextT,
+          },
+        };
+      }
+      if (orientation === 'landscape') {
+        return {
+          ...p,
+          ttd_landscape: {
+            ...curr,
+            [key]: nextT,
+          },
+        };
+      }
+      return {
+        ...p,
+        [key]: nextT,
+      };
+    });
+  };
+
+  const syncAllSigTransformsToBoth = (sourceOrientation: PaperOrientation) => {
+    setDraft((p) => {
+      const src = getSignatureForOrientation(p, sourceOrientation);
+      const currLandscape = getSignatureForOrientation(p, 'landscape');
+      const kepsekT = src.ttd_kepsek_transform ?? { x: 0, y: 0, scale: 1 };
+      const stempelT = src.stempel_kepsek_transform ?? { x: -28, y: 0, scale: 1 };
+      const guruT = src.ttd_guru_transform ?? { x: 0, y: 0, scale: 1 };
+      return {
+        ...p,
+        ttd_kepsek_transform: { ...kepsekT },
+        stempel_kepsek_transform: { ...stempelT },
+        ttd_guru_transform: { ...guruT },
+        ttd_landscape: {
+          ...currLandscape,
+          ttd_kepsek_transform: { ...kepsekT },
+          stempel_kepsek_transform: { ...stempelT },
+          ttd_guru_transform: { ...guruT },
+        },
+      };
+    });
+    setSavedNotice(
+      'Ukuran & posisi TTD Kepala Sekolah, Stempel, dan TTD Guru disamakan untuk Potret & Lanskap. Klik Simpan untuk menerapkan seterusnya.'
+    );
+  };
+
+  const resetSigImgTransform = (
+    role: 'kepsek' | 'guru' | 'stempel',
+    orientation: PaperOrientation
+  ) => {
+    updateSigImgTransform(role, orientation, {
+      x: role === 'stempel' ? -28 : 0,
+      y: 0,
+      scale: 1,
+    });
+  };
+
+  useEffect(() => {
+    if (!activeSigDrag) return;
+    const onPointerMove = (ev: PointerEvent) => {
+      const st = sigDragRef.current;
+      if (!st) return;
+      const zoomFactor = Math.max(0.25, previewZoom);
+      const dx = (ev.clientX - st.startClientX) / zoomFactor;
+      const dy = (ev.clientY - st.startClientY) / zoomFactor;
+      updateSigImgTransform(st.role, st.orientation, {
+        x: Math.round(st.origX + dx),
+        y: Math.round(st.origY + dy),
+      });
+    };
+    const stopDrag = () => {
+      justFinishedSigActionRef.current = Date.now();
+      sigDragRef.current = null;
+      setActiveSigDrag(null);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', stopDrag);
+    window.addEventListener('pointercancel', stopDrag);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', stopDrag);
+      window.removeEventListener('pointercancel', stopDrag);
+    };
+  }, [activeSigDrag, previewZoom]);
+
+  useEffect(() => {
+    if (!activeSigResize) return;
+    const onPointerMove = (ev: PointerEvent) => {
+      const st = sigResizeRef.current;
+      if (!st) return;
+      const zoomFactor = Math.max(0.25, previewZoom);
+      const dx = (ev.clientX - st.startClientX) / zoomFactor;
+      const dy = (ev.clientY - st.startClientY) / zoomFactor;
+      const dirX = st.handle.includes('e') ? 1 : -1;
+      const dirY = st.handle.includes('s') ? 1 : -1;
+      const delta = (dx * dirX + dy * dirY) / 2;
+      const baseDim = Math.max(46, Math.min(80, (st.unscaledW + st.unscaledH) / 4));
+      const nextScale = Math.max(
+        0.2,
+        Math.min(4.5, Number((st.origScale + delta / baseDim).toFixed(2)))
+      );
+      updateSigImgTransform(st.role, st.orientation, { scale: nextScale });
+    };
+    const stopResize = () => {
+      justFinishedSigActionRef.current = Date.now();
+      sigResizeRef.current = null;
+      setActiveSigResize(null);
+    };
+    window.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', stopResize);
+    window.addEventListener('pointercancel', stopResize);
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', stopResize);
+      window.removeEventListener('pointercancel', stopResize);
+    };
+  }, [activeSigResize, previewZoom]);
+
+  const copyKopToCoverFooter = () => {
+    const kopTexts = (draft.kop_lines || [])
+      .slice(0, 5)
+      .map((l) => (l.text || '').trim())
+      .filter(Boolean);
+    updateCover({
+      footer_mode: 'manual',
+      footer_lines: kopTexts.length > 0 ? kopTexts : [draft.nama_sekolah].filter(Boolean),
     });
   };
 
@@ -260,10 +803,44 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     }));
   };
 
+  useEffect(() => {
+    if (!isAdmin || guruWaliList.length === 0) return;
+    setSelectedGuruIds((prev) => {
+      const valid = prev.filter((id) => guruWaliList.some((g) => g.id === id));
+      if (valid.length > 0) return valid;
+      const firstWithStudents =
+        guruWaliList.find((g) => students.some((s) => doesStudentBelongToGuru(s, g))) ??
+        guruWaliList[0];
+      return firstWithStudents ? [firstWithStudents.id] : [];
+    });
+  }, [isAdmin, guruWaliList, students]);
+
+  const selectedGurus = useMemo(() => {
+    if (!isAdmin || guruScopeMode === 'all_school' || guruWaliList.length === 0) return [];
+    const matched = guruWaliList.filter((g) => selectedGuruIds.includes(g.id));
+    if (matched.length > 0) return matched;
+    return guruWaliList[0] ? [guruWaliList[0]] : [];
+  }, [isAdmin, guruScopeMode, guruWaliList, selectedGuruIds]);
+
+  const isPerGuruMode = isAdmin && guruScopeMode === 'selected_gurus' && selectedGurus.length > 0;
+  const primaryReportUser =
+    isPerGuruMode && selectedGurus.length === 1 ? selectedGurus[0] : currentUser;
+
+  const scopedRawStudents = useMemo(() => {
+    if (!isPerGuruMode) return students;
+    return students.filter((st) => selectedGurus.some((g) => doesStudentBelongToGuru(st, g)));
+  }, [isPerGuruMode, students, selectedGurus]);
+
+  const scopedRawLogs = useMemo(() => {
+    if (!isPerGuruMode) return logs;
+    const idSet = new Set(scopedRawStudents.map((s) => s.id));
+    return logs.filter((l) => idSet.has(l.student_id));
+  }, [isPerGuruMode, logs, scopedRawStudents]);
+
   const dummyBundle = useMemo(() => {
     if (!dummyEnabled) return null;
     return generateDummyReportBundle(
-      students,
+      scopedRawStudents,
       selectedStudentIds,
       draft,
       {
@@ -272,22 +849,22 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         spanMode: dummySpanMode,
         includeSampleClassmates: dummyIncludeClassmates,
       },
-      currentUser
+      primaryReportUser
     );
   }, [
     dummyEnabled,
-    students,
+    scopedRawStudents,
     selectedStudentIds,
     draft,
     dummyStartDate,
     dummyEndDate,
     dummySpanMode,
     dummyIncludeClassmates,
-    currentUser,
+    primaryReportUser,
   ]);
 
-  const effectiveStudents = dummyEnabled && dummyBundle ? dummyBundle.students : students;
-  const effectiveLogs = dummyEnabled && dummyBundle ? dummyBundle.logs : logs;
+  const effectiveStudents = dummyEnabled && dummyBundle ? dummyBundle.students : scopedRawStudents;
+  const effectiveLogs = dummyEnabled && dummyBundle ? dummyBundle.logs : scopedRawLogs;
 
   const enableDummyReport = () => {
     setDummyEnabled(true);
@@ -311,11 +888,25 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         sheet === 'lampiran_d' ||
         sheet === 'lampiran_e');
     return (
-      <div className="no-print w-full flex flex-wrap items-center justify-between gap-2 px-1 pb-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+      <div className="no-print w-full flex flex-wrap items-center justify-start gap-2 px-1 pb-1.5 text-[11px] text-slate-600 dark:text-slate-300">
         <div className="flex flex-wrap items-center gap-2">
           <span className="font-semibold">
             {title} · {ori === 'landscape' ? 'F4 Lanskap (330 × 215 mm)' : 'F4 Potret (215 × 330 mm)'}
           </span>
+          {sheet === 'sampul' && (
+            <button
+              type="button"
+              onClick={() => {
+                setShowSettings(true);
+                setOpenSections((prev) => ({ ...prev, sampul: true }));
+              }}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-50 dark:bg-purple-950/50 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-300 font-semibold hover:bg-purple-100 dark:hover:bg-purple-900/50 cursor-pointer"
+              title="Buka panel kustomisasi bebas halaman sampul"
+            >
+              <Palette className="w-3 h-3" />
+              <span>Atur Sampul</span>
+            </button>
+          )}
           {isDummySheet && (
             <button
               type="button"
@@ -354,13 +945,70 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             <span>Lanskap</span>
           </button>
         </div>
+        <button
+          type="button"
+          onClick={handleSave}
+          disabled={saving}
+          title="Simpan pengaturan format, ukuran & posisi TTD/Stempel saat ini"
+          className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg font-bold cursor-pointer transition-colors disabled:opacity-60 ${
+            hasUnsavedChanges
+              ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+              : 'bg-white/95 dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 hover:bg-emerald-50'
+          }`}
+        >
+          {saving ? (
+            <Loader2 className="w-3 h-3 animate-spin" />
+          ) : hasUnsavedChanges ? (
+            <Save className="w-3 h-3" />
+          ) : (
+            <Check className="w-3 h-3" />
+          )}
+          <span>{saving ? 'Menyimpan...' : hasUnsavedChanges ? 'Simpan' : 'Tersimpan'}</span>
+        </button>
       </div>
     );
   };
 
+  const normalizedSavedJson = useMemo(
+    () => JSON.stringify(sanitizePrintConfigForFirestore(config || DEFAULT_PRINT_CONFIG)),
+    [config]
+  );
+
+  const normalizedDraftJson = useMemo(
+    () => JSON.stringify(sanitizePrintConfigForFirestore(draft)),
+    [draft]
+  );
+
+  const hasUnsavedChanges = normalizedDraftJson !== normalizedSavedJson;
+
+  const hasSigTransformMismatch = useMemo(() => {
+    const pKepsek = draft.ttd_kepsek_transform ?? { x: 0, y: 0, scale: 1 };
+    const pStempel = draft.stempel_kepsek_transform ?? { x: -28, y: 0, scale: 1 };
+    const pGuru = draft.ttd_guru_transform ?? { x: 0, y: 0, scale: 1 };
+    const lSig = getSignatureForOrientation(draft, 'landscape');
+    const lKepsek = lSig.ttd_kepsek_transform ?? { x: 0, y: 0, scale: 1 };
+    const lStempel = lSig.stempel_kepsek_transform ?? { x: -28, y: 0, scale: 1 };
+    const lGuru = lSig.ttd_guru_transform ?? { x: 0, y: 0, scale: 1 };
+    const diff = (a: SignatureImageTransform, b: SignatureImageTransform) =>
+      Math.round(a.x) !== Math.round(b.x) ||
+      Math.round(a.y) !== Math.round(b.y) ||
+      Math.abs((a.scale ?? 1) - (b.scale ?? 1)) > 0.005;
+    return diff(pKepsek, lKepsek) || diff(pStempel, lStempel) || diff(pGuru, lGuru);
+  }, [draft]);
+
   useEffect(() => {
-    setDraft(config || DEFAULT_PRINT_CONFIG);
-  }, [config]);
+    const incoming = config || DEFAULT_PRINT_CONFIG;
+    const prevIncoming = prevIncomingConfigJsonRef.current;
+    if (incoming && normalizedSavedJson === prevIncoming) return;
+    prevIncomingConfigJsonRef.current = normalizedSavedJson;
+    setDraft((currentDraft) => {
+      const currentJson = JSON.stringify(sanitizePrintConfigForFirestore(currentDraft));
+      if (!prevIncoming || currentJson === prevIncoming || currentJson === normalizedSavedJson) {
+        return incoming;
+      }
+      return currentDraft;
+    });
+  }, [config, normalizedSavedJson]);
 
   useEffect(() => {
     if (effectiveStudents.length === 0) return;
@@ -435,7 +1083,183 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   const selectedDocLabel =
     DOC_OPTIONS.find((opt) => opt.id === selectedDoc)?.label ?? DOC_OPTIONS[0].label;
 
+  const toggleGuruSelection = (guru: WcUser) => {
+    setGuruScopeMode('selected_gurus');
+    const isCurrentlySelected = selectedGuruIds.includes(guru.id);
+    if (isCurrentlySelected) {
+      if (selectedGuruIds.length <= 1) return;
+      const nextGuruIds = selectedGuruIds.filter((id) => id !== guru.id);
+      setSelectedGuruIds(nextGuruIds);
+      const remainingGurus = guruWaliList.filter((g) => nextGuruIds.includes(g.id));
+      const remainingStudentIds = new Set(
+        students
+          .filter((st) => remainingGurus.some((g) => doesStudentBelongToGuru(st, g)))
+          .map((s) => s.id)
+      );
+      setSelectedStudentIds((prev) => {
+        const filtered = prev.filter((id) => remainingStudentIds.has(id));
+        if (filtered.length > 0) return filtered;
+        const firstId = Array.from(remainingStudentIds)[0];
+        return firstId ? [firstId] : [];
+      });
+    } else {
+      const nextGuruIds = [...selectedGuruIds, guru.id];
+      setSelectedGuruIds(nextGuruIds);
+      const addedStudentIds = students
+        .filter((st) => doesStudentBelongToGuru(st, guru))
+        .map((s) => s.id);
+      if (addedStudentIds.length > 0) {
+        setSelectedStudentIds((prev) => Array.from(new Set([...prev, ...addedStudentIds])));
+      }
+    }
+  };
+
+  const selectSingleGuruOnly = (guru: WcUser) => {
+    setGuruScopeMode('selected_gurus');
+    setSelectedGuruIds([guru.id]);
+    const guruStudents = students.filter((st) => doesStudentBelongToGuru(st, guru));
+    setSelectedStudentIds(guruStudents.map((s) => s.id));
+  };
+
+  const selectAllGurus = () => {
+    if (guruWaliList.length === 0) return;
+    setGuruScopeMode('selected_gurus');
+    setSelectedGuruIds(guruWaliList.map((g) => g.id));
+    const allGuruStudentIds = students
+      .filter((st) => guruWaliList.some((g) => doesStudentBelongToGuru(st, g)))
+      .map((s) => s.id);
+    setSelectedStudentIds(allGuruStudentIds);
+  };
+
+  const filteredPickerGurus = useMemo(() => {
+    const q = guruSearchQuery.trim().toLowerCase();
+    if (!q) return guruWaliList;
+    return guruWaliList.filter(
+      (g) =>
+        g.nama.toLowerCase().includes(q) ||
+        (g.nip || '').toLowerCase().includes(q) ||
+        (g.jabatan || '').toLowerCase().includes(q)
+    );
+  }, [guruWaliList, guruSearchQuery]);
+
+  const guruButtonLabel = useMemo(() => {
+    if (!isPerGuruMode) {
+      return `Semua Sekolah (Admin · ${students.length} murid)`;
+    }
+    if (selectedGurus.length === 1) {
+      const g = selectedGurus[0];
+      const count = students.filter((st) => doesStudentBelongToGuru(st, g)).length;
+      return `Guru: ${g.nama} (${count} murid)`;
+    }
+    if (guruWaliList.length > 1 && selectedGurus.length === guruWaliList.length) {
+      return `Semua Guru Wali (${selectedGurus.length} guru)`;
+    }
+    return `${selectedGurus.length} Guru Wali Dipilih (${selectedGurus[0]?.nama.split(' ')[0] || ''}, +${selectedGurus.length - 1})`;
+  }, [isPerGuruMode, selectedGurus, guruWaliList.length, students]);
+
+  interface LocalGuruRenderCtx {
+    reportUser: WcUser | null | undefined;
+    students: WcStudent[];
+    selectedStudents: WcStudent[];
+    logs: WcLog[];
+    dummyBundle: ReturnType<typeof generateDummyReportBundle> | null;
+  }
+
+  const guruRenderBundles: LocalGuruRenderCtx[] = useMemo(() => {
+    if (!isPerGuruMode || selectedGurus.length <= 1) {
+      return [
+        {
+          reportUser: primaryReportUser,
+          students: classStudentsForSheets,
+          selectedStudents,
+          logs: classLogsForSheets,
+          dummyBundle,
+        },
+      ];
+    }
+
+    return selectedGurus.map((guru) => {
+      const gRawStudents = students.filter((st) => doesStudentBelongToGuru(st, guru));
+      const gRawIds = new Set(gRawStudents.map((s) => s.id));
+      const gRawLogs = logs.filter((l) => gRawIds.has(l.student_id));
+      const gSelectedIds = gRawStudents
+        .filter((s) => selectedStudentIds.includes(s.id))
+        .map((s) => s.id);
+      const gTargetIds = gSelectedIds.length > 0 ? gSelectedIds : gRawStudents.map((s) => s.id);
+
+      const gDummy = dummyEnabled
+        ? generateDummyReportBundle(
+            gRawStudents,
+            gTargetIds,
+            draft,
+            {
+              startDate: dummyStartDate,
+              endDate: dummyEndDate,
+              spanMode: dummySpanMode,
+              includeSampleClassmates: dummyIncludeClassmates,
+            },
+            guru
+          )
+        : null;
+
+      const gEffStudents = dummyEnabled && gDummy ? gDummy.students : gRawStudents;
+      const gEffLogs = dummyEnabled && gDummy ? gDummy.logs : gRawLogs;
+      const gSelectedStudents =
+        dummyEnabled && gDummy
+          ? gEffStudents
+          : gEffStudents.filter((s) => gTargetIds.includes(s.id));
+      const gSheetStudents =
+        scopeClassSheetsToSelected && gSelectedStudents.length > 0
+          ? gSelectedStudents
+          : gEffStudents;
+      const gSheetStudentIds = new Set(gSheetStudents.map((s) => s.id));
+      const gSheetLogs =
+        scopeClassSheetsToSelected && gSelectedStudents.length > 0
+          ? gEffLogs.filter((l) => gSheetStudentIds.has(l.student_id))
+          : gEffLogs;
+
+      return {
+        reportUser: guru,
+        students: gSheetStudents,
+        selectedStudents: gSelectedStudents.length > 0 ? gSelectedStudents : gSheetStudents,
+        logs: gSheetLogs,
+        dummyBundle: gDummy,
+      };
+    });
+  }, [
+    isPerGuruMode,
+    selectedGurus,
+    primaryReportUser,
+    classStudentsForSheets,
+    selectedStudents,
+    classLogsForSheets,
+    dummyBundle,
+    students,
+    logs,
+    selectedStudentIds,
+    dummyEnabled,
+    draft,
+    dummyStartDate,
+    dummyEndDate,
+    dummySpanMode,
+    dummyIncludeClassmates,
+    scopeClassSheetsToSelected,
+  ]);
+
+  const exportGuruBundles: PrintExportGuruBundle[] = useMemo(
+    () =>
+      guruRenderBundles.map((b) => ({
+        currentUser: b.reportUser,
+        students: b.students,
+        selectedStudents: b.selectedStudents,
+        activeStudent: b.selectedStudents[0] ?? b.students[0] ?? null,
+        logs: b.logs,
+      })),
+    [guruRenderBundles]
+  );
+
   const studentButtonLabel = useMemo(() => {
+    if (effectiveStudents.length === 0) return 'Belum ada murid';
     if (selectedStudents.length === 0) return 'Pilih Murid';
     if (selectedStudents.length === 1) {
       return `Murid: ${selectedStudents[0].nama_lengkap} (${selectedStudents[0].kelas})`;
@@ -457,9 +1281,20 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   const handleSave = async () => {
     setSaving(true);
     setSavedNotice('');
+    setPrintError('');
     try {
-      await savePrintConfig(draft);
-      setSavedNotice('Pengaturan Kop Surat & TTD F4 berhasil disimpan ke Firestore.');
+      const sanitized = sanitizePrintConfigForFirestore(draft);
+      await savePrintConfig(sanitized);
+      prevIncomingConfigJsonRef.current = JSON.stringify(sanitized);
+      setDraft(sanitized);
+      onConfigSaved?.(sanitized);
+      setSavedNotice(
+        'Pengaturan Kop Surat, ukuran & posisi TTD/Stempel berhasil disimpan dan otomatis digunakan untuk cetakan selanjutnya.'
+      );
+    } catch (err) {
+      setPrintError(
+        err instanceof Error ? err.message : 'Gagal menyimpan pengaturan format cetak ke Firestore.'
+      );
     } finally {
       setSaving(false);
     }
@@ -518,6 +1353,33 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
       };
     });
     setSavedNotice('Pengaturan Tanda Tangan Potret berhasil disalin ke Mode Lanskap.');
+  };
+
+  const copyLandscapeSigToPortrait = () => {
+    setDraft((p) => {
+      const landscapeSig = getSignatureForOrientation(p, 'landscape');
+      return {
+        ...p,
+        ttd_layout: landscapeSig.ttd_layout,
+        ttd_offset_x: landscapeSig.ttd_offset_x,
+        ttd_left_offset_x: landscapeSig.ttd_left_offset_x,
+        ttd_right_offset_x: landscapeSig.ttd_right_offset_x,
+        ttd_spacer: landscapeSig.ttd_spacer,
+        ttd_align: landscapeSig.ttd_align,
+        ttd_left_rows: landscapeSig.ttd_left_rows.map((r) => ({ ...r })),
+        ttd_right_rows: landscapeSig.ttd_right_rows.map((r) => ({ ...r })),
+        ttd_kepsek_transform: landscapeSig.ttd_kepsek_transform
+          ? { ...landscapeSig.ttd_kepsek_transform }
+          : p.ttd_kepsek_transform,
+        ttd_guru_transform: landscapeSig.ttd_guru_transform
+          ? { ...landscapeSig.ttd_guru_transform }
+          : p.ttd_guru_transform,
+        stempel_kepsek_transform: landscapeSig.stempel_kepsek_transform
+          ? { ...landscapeSig.stempel_kepsek_transform }
+          : p.stempel_kepsek_transform,
+      };
+    });
+    setSavedNotice('Pengaturan Tanda Tangan Lanskap berhasil disalin ke Mode Potret.');
   };
 
   const updateSigRow = (
@@ -668,12 +1530,211 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   };
 
   // Independent per-column signature block using orientation-specific settings
-  const renderColumnRows = (rows: SignatureRow[], spacerPx: number, colOffsetX = 0) => {
+  const renderColumnRows = (
+    rows: SignatureRow[],
+    spacerPx: number,
+    colOffsetX = 0,
+    sigImageOpts?: {
+      role: 'kepsek' | 'guru';
+      orientation: PaperOrientation;
+      align: SignatureSettings['ttd_align'];
+      url: string;
+      visible: boolean;
+      stempelUrl?: string;
+      stempelVisible?: boolean;
+    }
+  ) => {
     const hasExplicitSpacer = rows.some((r) => r.spacerBefore !== undefined);
     const fallbackIdx = Math.max(1, rows.length - 2);
+    const alignMode = sigImageOpts?.align ?? 'left';
+
+    const renderDraggableImgBox = (
+      imgRole: 'kepsek' | 'guru' | 'stempel',
+      url: string,
+      visible: boolean,
+      orientation: PaperOrientation
+    ) => {
+      if (!visible || !url) return null;
+      const sigT = getSigImgTransform(imgRole, orientation);
+      const isSigSelected = Boolean(
+        selectedSigRole &&
+          selectedSigRole.role === imgRole &&
+          selectedSigRole.orientation === orientation
+      );
+      const isSigDragging = Boolean(
+        activeSigDrag &&
+          activeSigDrag.role === imgRole &&
+          activeSigDrag.orientation === orientation
+      );
+      const isSigResizing = Boolean(
+        activeSigResize &&
+          activeSigResize.role === imgRole &&
+          activeSigResize.orientation === orientation
+      );
+      const invScale = 1 / Math.max(0.2, sigT.scale);
+      const baseBoxW = imgRole === 'stempel' ? 92 : 140;
+      const baseBoxH =
+        imgRole === 'stempel' ? 92 : Math.max(46, Math.min(76, spacerPx + 10));
+
+      const roleLabel =
+        imgRole === 'stempel' ? 'Stempel' : imgRole === 'kepsek' ? 'TTD Kepsek' : 'TTD Guru';
+      const accentRing =
+        imgRole === 'stempel'
+          ? isSigDragging || isSigResizing
+            ? 'ring-2 ring-purple-600 ring-offset-1 ring-offset-white/80 shadow-md'
+            : isSigSelected
+              ? 'ring-2 ring-purple-600 ring-offset-1 ring-offset-white/80'
+              : 'ring-1 ring-transparent hover:ring-purple-400 hover:ring-dashed'
+          : isSigDragging || isSigResizing
+            ? 'ring-2 ring-blue-600 ring-offset-1 ring-offset-white/80 shadow-md'
+            : isSigSelected
+              ? 'ring-2 ring-blue-600 ring-offset-1 ring-offset-white/80'
+              : 'ring-1 ring-transparent hover:ring-blue-400 hover:ring-dashed';
+      const baseZ = isSigDragging || isSigResizing ? 45 : isSigSelected ? 35 : imgRole === 'stempel' ? 15 : 20;
+
+      const horizontalAnchorStyle: React.CSSProperties =
+        alignMode === 'center'
+          ? { left: '50%', marginLeft: `${-Math.round(baseBoxW / 2)}px` }
+          : alignMode === 'right'
+            ? { right: '0px' }
+            : { left: '0px' };
+
+      const corners: {
+        id: 'nw' | 'ne' | 'sw' | 'se';
+        pos: string;
+        cursor: string;
+      }[] = [
+        { id: 'nw', pos: '-top-1.5 -left-1.5', cursor: 'cursor-nwse-resize' },
+        { id: 'ne', pos: '-top-1.5 -right-1.5', cursor: 'cursor-nesw-resize' },
+        { id: 'sw', pos: '-bottom-1.5 -left-1.5', cursor: 'cursor-nesw-resize' },
+        { id: 'se', pos: '-bottom-1.5 -right-1.5', cursor: 'cursor-nwse-resize' },
+      ];
+
+      return (
+        <div
+          key={`sig-img-${imgRole}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            setSelectedSigRole({ role: imgRole, orientation });
+            setSigEditMode(orientation);
+          }}
+          onPointerDown={(e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setSelectedSigRole({ role: imgRole, orientation });
+            setSigEditMode(orientation);
+            sigDragRef.current = {
+              role: imgRole,
+              orientation,
+              startClientX: e.clientX,
+              startClientY: e.clientY,
+              origX: sigT.x,
+              origY: sigT.y,
+            };
+            setActiveSigDrag({ role: imgRole, orientation });
+          }}
+          title={`Seret untuk memindahkan ${roleLabel}, tarik 4 sudut untuk perbesar / perkecil bebas`}
+          className={`cover-el-draggable group/sig absolute flex items-center justify-center select-none cursor-move rounded transition-[box-shadow] ${accentRing}`}
+          style={{
+            ...horizontalAnchorStyle,
+            top: '50%',
+            marginTop: `${-Math.round(baseBoxH / 2)}px`,
+            width: `${baseBoxW}px`,
+            height: `${baseBoxH}px`,
+            zIndex: baseZ,
+            transform: `translate(${sigT.x}px, ${sigT.y}px) scale(${sigT.scale})`,
+            transformOrigin: 'center center',
+            touchAction: 'none',
+          }}
+        >
+          <SmartPhoto
+            src={url}
+            alt={roleLabel}
+            className="w-full h-full object-contain pointer-events-none select-none mix-blend-multiply"
+          />
+          <span
+            className={`no-print pointer-events-none absolute -top-5 left-1/2 px-1.5 py-0.5 rounded text-white text-[9px] font-bold font-mono-tabular whitespace-nowrap shadow-xs z-50 transition-opacity ${
+              imgRole === 'stempel' ? 'bg-purple-700' : 'bg-blue-600'
+            } ${isSigSelected ? 'opacity-100' : 'opacity-0 group-hover/sig:opacity-100'}`}
+            style={{ transform: `translateX(-50%) scale(${invScale})` }}
+          >
+            {roleLabel} · {Math.round(sigT.scale * 100)}%
+          </span>
+          {corners.map((c) => (
+            <span
+              key={c.id}
+              onPointerDown={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setSelectedSigRole({ role: imgRole, orientation });
+                setSigEditMode(orientation);
+                sigResizeRef.current = {
+                  role: imgRole,
+                  orientation,
+                  handle: c.id,
+                  startClientX: e.clientX,
+                  startClientY: e.clientY,
+                  origScale: sigT.scale,
+                  unscaledW: baseBoxW,
+                  unscaledH: baseBoxH,
+                };
+                setActiveSigResize({ role: imgRole, orientation });
+              }}
+              onClick={(e) => e.stopPropagation()}
+              title="Tarik sudut untuk perbesar / perkecil secara bebas"
+              style={{ transform: `scale(${invScale})` }}
+              className={`no-print absolute ${c.pos} w-3.5 h-3.5 rounded-[3px] bg-white border-2 shadow-sm z-50 transition-opacity ${
+                imgRole === 'stempel'
+                  ? 'border-purple-600 hover:bg-purple-100'
+                  : 'border-blue-600 hover:bg-blue-100'
+              } ${isSigSelected ? 'opacity-100' : 'opacity-45 group-hover/sig:opacity-100'} ${c.cursor}`}
+            />
+          ))}
+        </div>
+      );
+    };
+
+    const renderSpacerGraphics = () => {
+      if (!sigImageOpts) return null;
+      return (
+        <>
+          {sigImageOpts.role === 'kepsek' &&
+            sigImageOpts.stempelVisible &&
+            sigImageOpts.stempelUrl &&
+            renderDraggableImgBox(
+              'stempel',
+              sigImageOpts.stempelUrl,
+              true,
+              sigImageOpts.orientation
+            )}
+          {sigImageOpts.visible &&
+            sigImageOpts.url &&
+            renderDraggableImgBox(
+              sigImageOpts.role,
+              sigImageOpts.url,
+              true,
+              sigImageOpts.orientation
+            )}
+        </>
+      );
+    };
+
+    const hasSpacerAppliedInRows = rows.some((r, ri) =>
+      r.spacerBefore !== undefined ? r.spacerBefore : !hasExplicitSpacer && ri === fallbackIdx
+    );
+
+    const hasAnyGraphic = Boolean(
+      sigImageOpts &&
+        ((sigImageOpts.visible && sigImageOpts.url) ||
+          (sigImageOpts.role === 'kepsek' &&
+            sigImageOpts.stempelVisible &&
+            sigImageOpts.stempelUrl))
+    );
+
     return (
       <div
-        className="min-w-0"
+        className="min-w-0 relative"
         style={{
           transform: colOffsetX ? `translateX(${colOffsetX}px)` : undefined,
         }}
@@ -682,27 +1743,275 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           const applySpacer =
             r.spacerBefore !== undefined ? r.spacerBefore : !hasExplicitSpacer && ri === fallbackIdx;
           return (
-            <div
-              key={r.id}
-              style={{
-                marginTop: applySpacer ? `${spacerPx}px` : ri === 0 ? '0px' : '2px',
-                fontWeight: r.bold ? 700 : 400,
-                textDecoration: r.underline ? 'underline' : 'none',
-              }}
-            >
-              {r.text || '\u00A0'}
-            </div>
+            <React.Fragment key={r.id}>
+              {applySpacer && (
+                <div
+                  className="relative overflow-visible"
+                  style={{
+                    height: `${spacerPx}px`,
+                  }}
+                >
+                  {renderSpacerGraphics()}
+                </div>
+              )}
+              <div
+                style={{
+                  marginTop: applySpacer ? '0px' : ri === 0 ? '0px' : '2px',
+                  fontWeight: r.bold ? 700 : 400,
+                  textDecoration: r.underline ? 'underline' : 'none',
+                }}
+              >
+                {r.text || '\u00A0'}
+              </div>
+            </React.Fragment>
           );
         })}
+        {!hasSpacerAppliedInRows && hasAnyGraphic && (
+          <div
+            className="relative overflow-visible"
+            style={{
+              height: `${spacerPx}px`,
+            }}
+          >
+            {renderSpacerGraphics()}
+          </div>
+        )}
       </div>
     );
   };
 
-  const renderSignatureBlock = (orientation: PaperOrientation = 'portrait') => {
+  const renderSignatureBlock = (
+    orientation: PaperOrientation = 'portrait',
+    reportUser: WcUser | null | undefined = primaryReportUser
+  ) => {
     const { sig, leftRows, rightRows } = resolveSignatureColumns(
       draft,
       orientation,
-      currentUser
+      reportUser
+    );
+    const showImagesMaster = draft.ttd_show_images !== false;
+    const kepsekUrl = (draft.ttd_kepsek_url || '').trim();
+    const guruUrl = (reportUser?.ttd_url || draft.ttd_guru_url || '').trim();
+    const stempelUrl = (draft.stempel_kepsek_url || '').trim();
+    const showKepsekImg = showImagesMaster && draft.ttd_show_kepsek !== false && Boolean(kepsekUrl);
+    const showGuruImg = showImagesMaster && draft.ttd_show_guru !== false && Boolean(guruUrl);
+    const showStempelImg =
+      showImagesMaster && draft.ttd_show_stempel !== false && Boolean(stempelUrl);
+
+    const leftRole: 'kepsek' | 'guru' = sig.ttd_layout === 'guru_kepsek' ? 'guru' : 'kepsek';
+    const rightRole: 'kepsek' | 'guru' = sig.ttd_layout === 'guru_kepsek' ? 'kepsek' : 'guru';
+
+    const leftImgOpts = {
+      role: leftRole,
+      orientation,
+      align: sig.ttd_align,
+      url: leftRole === 'kepsek' ? kepsekUrl : guruUrl,
+      visible: leftRole === 'kepsek' ? showKepsekImg : showGuruImg,
+      ...(leftRole === 'kepsek'
+        ? { stempelUrl, stempelVisible: showStempelImg }
+        : {}),
+    };
+    const rightImgOpts = {
+      role: rightRole,
+      orientation,
+      align: sig.ttd_align,
+      url: rightRole === 'kepsek' ? kepsekUrl : guruUrl,
+      visible: rightRole === 'kepsek' ? showKepsekImg : showGuruImg,
+      ...(rightRole === 'kepsek'
+        ? { stempelUrl, stempelVisible: showStempelImg }
+        : {}),
+    };
+
+    const availableGraphicItems: Array<{
+      role: 'kepsek' | 'stempel' | 'guru';
+      label: string;
+    }> = [];
+    if (showKepsekImg) availableGraphicItems.push({ role: 'kepsek', label: 'TTD Kepsek' });
+    if (showStempelImg) availableGraphicItems.push({ role: 'stempel', label: 'Stempel' });
+    if (showGuruImg) availableGraphicItems.push({ role: 'guru', label: 'TTD Guru' });
+
+    const activeBarRole =
+      selectedSigRole &&
+      selectedSigRole.orientation === orientation &&
+      availableGraphicItems.some((item) => item.role === selectedSigRole.role)
+        ? selectedSigRole.role
+        : null;
+    const activeBarTransform = activeBarRole
+      ? getSigImgTransform(activeBarRole, orientation)
+      : null;
+
+    const sigQuickBar = availableGraphicItems.length > 0 && (
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="no-print mb-2 px-2.5 py-1.5 rounded-xl bg-slate-50/95 border border-slate-200 flex flex-wrap items-center justify-start gap-2 text-[10.5px] font-sans"
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="inline-flex items-center gap-1 font-bold text-slate-600">
+            <Move className="w-3 h-3 text-blue-600" />
+            <span>Atur Bebas:</span>
+          </span>
+          {availableGraphicItems.map((item) => {
+            const isActive = activeBarRole === item.role;
+            return (
+              <button
+                key={item.role}
+                type="button"
+                onClick={() => {
+                  setSelectedSigRole(isActive ? null : { role: item.role, orientation });
+                  setSigEditMode(orientation);
+                }}
+                className={`px-2 py-0.5 rounded-md font-bold cursor-pointer transition-colors ${
+                  isActive
+                    ? item.role === 'stempel'
+                      ? 'bg-purple-600 text-white'
+                      : 'bg-blue-600 text-white'
+                    : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {item.label}
+              </button>
+            );
+          })}
+
+          <button
+            type="button"
+            onClick={handleSave}
+            disabled={saving}
+            title="Simpan ukuran & posisi TTD/Stempel saat ini untuk cetakan selanjutnya"
+            className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg font-bold cursor-pointer transition-colors disabled:opacity-60 ${
+              hasUnsavedChanges
+                ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                : 'bg-white text-emerald-700 border border-emerald-200 hover:bg-emerald-50'
+            }`}
+          >
+            {saving ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : hasUnsavedChanges ? (
+              <Save className="w-3 h-3" />
+            ) : (
+              <Check className="w-3 h-3" />
+            )}
+            <span>
+              {saving ? 'Menyimpan...' : hasUnsavedChanges ? 'Simpan Posisi & Ukuran' : 'Tersimpan'}
+            </span>
+          </button>
+
+          {!activeBarRole && (
+            <span className="text-[10px] text-slate-500">
+              Seret gambar untuk geser bebas, tarik 4 sudut untuk perbesar/perkecil.
+            </span>
+          )}
+        </div>
+
+        {activeBarRole && activeBarTransform && (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="px-1.5 py-0.5 rounded bg-slate-200/80 text-slate-800 font-mono-tabular font-semibold">
+              X:{activeBarTransform.x} Y:{activeBarTransform.y}
+            </span>
+            <div className="inline-flex items-center gap-0.5 bg-white rounded-lg p-0.5 border border-slate-200">
+              <button
+                type="button"
+                onClick={() =>
+                  updateSigImgTransform(activeBarRole, orientation, {
+                    x: activeBarTransform.x - 5,
+                  })
+                }
+                title="Geser kiri 5px"
+                className="p-0.5 rounded hover:bg-slate-100 cursor-pointer"
+              >
+                <ArrowLeft className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSigImgTransform(activeBarRole, orientation, {
+                    y: activeBarTransform.y - 5,
+                  })
+                }
+                title="Geser atas 5px"
+                className="p-0.5 rounded hover:bg-slate-100 cursor-pointer"
+              >
+                <ArrowUp className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSigImgTransform(activeBarRole, orientation, {
+                    y: activeBarTransform.y + 5,
+                  })
+                }
+                title="Geser bawah 5px"
+                className="p-0.5 rounded hover:bg-slate-100 cursor-pointer"
+              >
+                <ArrowDown className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSigImgTransform(activeBarRole, orientation, {
+                    x: activeBarTransform.x + 5,
+                  })
+                }
+                title="Geser kanan 5px"
+                className="p-0.5 rounded hover:bg-slate-100 cursor-pointer"
+              >
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+
+            <div className="inline-flex items-center gap-0.5 bg-white rounded-lg px-1 py-0.5 border border-slate-200">
+              <button
+                type="button"
+                onClick={() =>
+                  updateSigImgTransform(activeBarRole, orientation, {
+                    scale: Math.max(0.2, activeBarTransform.scale - 0.1),
+                  })
+                }
+                title="Perkecil 10%"
+                className="px-1.5 rounded hover:bg-slate-100 font-bold cursor-pointer"
+              >
+                −
+              </button>
+              <input
+                type="number"
+                min={20}
+                max={450}
+                value={Math.round(activeBarTransform.scale * 100)}
+                onChange={(e) => {
+                  const pct = Number(e.target.value);
+                  if (Number.isFinite(pct) && pct > 0) {
+                    updateSigImgTransform(activeBarRole, orientation, {
+                      scale: pct / 100,
+                    });
+                  }
+                }}
+                className="w-10 bg-transparent text-center font-mono-tabular text-[10px] font-bold focus:outline-none"
+              />
+              <span className="text-[10px] text-slate-500">%</span>
+              <button
+                type="button"
+                onClick={() =>
+                  updateSigImgTransform(activeBarRole, orientation, {
+                    scale: Math.min(4.5, activeBarTransform.scale + 0.1),
+                  })
+                }
+                title="Perbesar 10%"
+                className="px-1.5 rounded hover:bg-slate-100 font-bold cursor-pointer"
+              >
+                +
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => resetSigImgTransform(activeBarRole, orientation)}
+              className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 border border-amber-200 font-semibold cursor-pointer hover:bg-amber-100"
+            >
+              Reset
+            </button>
+          </div>
+        )}
+      </div>
     );
 
     if (sig.ttd_layout === 'stacked') {
@@ -714,8 +2023,9 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             textAlign: sig.ttd_align,
           }}
         >
-          {renderColumnRows(leftRows, sig.ttd_spacer, sig.ttd_left_offset_x ?? 0)}
-          {renderColumnRows(rightRows, sig.ttd_spacer, sig.ttd_right_offset_x ?? 0)}
+          {sigQuickBar}
+          {renderColumnRows(leftRows, sig.ttd_spacer, sig.ttd_left_offset_x ?? 0, leftImgOpts)}
+          {renderColumnRows(rightRows, sig.ttd_spacer, sig.ttd_right_offset_x ?? 0, rightImgOpts)}
         </div>
       );
     }
@@ -728,90 +2038,925 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           textAlign: sig.ttd_align,
         }}
       >
+        {sigQuickBar}
         <div className="grid grid-cols-2 gap-8 items-start">
-          {renderColumnRows(leftRows, sig.ttd_spacer, sig.ttd_left_offset_x ?? 0)}
-          {renderColumnRows(rightRows, sig.ttd_spacer, sig.ttd_right_offset_x ?? 0)}
+          {renderColumnRows(leftRows, sig.ttd_spacer, sig.ttd_left_offset_x ?? 0, leftImgOpts)}
+          {renderColumnRows(rightRows, sig.ttd_spacer, sig.ttd_right_offset_x ?? 0, rightImgOpts)}
         </div>
       </div>
     );
   };
 
-  const renderSampulPage = (scopedStudent?: WcStudent | null, keySuffix = '') => (
-    <div key={`sampul${keySuffix}`} className="flex flex-col items-center">
-      {renderSheetControlStrip(
-        'sampul',
-        scopedStudent ? `Halaman Sampul — ${scopedStudent.nama_lengkap}` : 'Halaman Sampul'
-      )}
-      <div
-        className={getPageClass('sampul', 'flex flex-col justify-between')}
-        style={getPageStyle()}
-      >
-      <div className="pt-14">
-        <div className="text-center space-y-4">
-          <p className="text-[11pt] font-bold tracking-widest uppercase text-slate-700">
-            DOKUMEN RESMI PENDAMPINGAN PERWALIAN SEKOLAH
-          </p>
-          <h1 className="text-[22pt] font-bold tracking-tight leading-tight text-slate-900">
-            BUKU JURNAL GURU WALI
-          </h1>
-          <p className="text-[12pt] font-semibold text-slate-800">
-            Berdasarkan Peraturan Menteri Pendidikan Dasar dan Menengah Nomor 11 Tahun 2025
-          </p>
-        </div>
+  const renderSampulPage = (
+    scopedStudent?: WcStudent | null,
+    keySuffix = '',
+    bundleCtx?: LocalGuruRenderCtx
+  ) => {
+    const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const activeSheetStudents = bundleCtx ? bundleCtx.students : classStudentsForSheets;
+    const { cover, yearText, badgeText, footerLines } = resolveCoverDetails(
+      draft,
+      activeReportUser
+    );
+    const isLandscape = getOrientation('sampul') === 'landscape';
+    const coverFontStack = resolveCoverFontStack(cover.font_family);
 
-        <div className="my-12 flex justify-center">
-          {draft.logo_kiri && (
-            <div className="w-36 h-36 flex items-center justify-center">
+    const makeCoverElProps = (
+      key: CoverElementKey,
+      origin = 'center center',
+      extraStyle?: React.CSSProperties
+    ) => {
+      const t = getCoverElTransform(key);
+      const isSelected = coverDragMode && selectedCoverEl === key;
+      const isDragging = coverDragMode && activeDragKey === key;
+      const transformStr = `translate(${t.x}px, ${t.y}px) scale(${t.scale ?? 1}) rotate(${t.rotate ?? 0}deg)`;
+      const style: React.CSSProperties = {
+        ...extraStyle,
+        transform: transformStr,
+        transformOrigin: origin,
+        touchAction: coverDragMode ? 'none' : undefined,
+      };
+      const interactiveClass = coverDragMode
+        ? `cover-el-draggable relative select-none cursor-move rounded-lg transition-[box-shadow] ${
+            isDragging
+              ? 'ring-2 ring-purple-600 ring-offset-2 ring-offset-white/80 shadow-lg z-40'
+              : isSelected
+                ? 'ring-2 ring-purple-600 ring-offset-2 ring-offset-white/70 z-30'
+                : 'hover:ring-2 hover:ring-purple-400/80 hover:ring-dashed'
+          }`
+        : '';
+      return {
+        style,
+        className: interactiveClass,
+        onClick: (e: React.MouseEvent) => {
+          if (!coverDragMode) return;
+          e.stopPropagation();
+          setSelectedCoverEl(key);
+        },
+        onPointerDown: (e: React.PointerEvent) => {
+          if (!coverDragMode || e.button !== 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          setSelectedCoverEl(key);
+          coverDragRef.current = {
+            key,
+            startClientX: e.clientX,
+            startClientY: e.clientY,
+            origX: t.x,
+            origY: t.y,
+          };
+          setActiveDragKey(key);
+        },
+        title: coverDragMode
+          ? `Seret untuk memindahkan ${
+              COVER_ELEMENT_META.find((m) => m.key === key)?.label ?? key
+            }`
+          : undefined,
+      };
+    };
+
+    const renderResizeHandles = (key: CoverElementKey) => {
+      if (!coverDragMode || selectedCoverEl !== key) return null;
+      const t = getCoverElTransform(key);
+      const curScale = Math.max(0.15, t.scale ?? 1);
+      const invScale = 1 / curScale;
+      const startResize = (
+        handle: 'nw' | 'ne' | 'sw' | 'se' | 'e' | 'w',
+        e: React.PointerEvent
+      ) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = e.currentTarget.parentElement?.getBoundingClientRect();
+        const z = Math.max(0.25, previewZoom);
+        const unscaledW = rect ? rect.width / (z * curScale) : 160;
+        const unscaledH = rect ? rect.height / (z * curScale) : 80;
+        const origWidthVal =
+          key === 'divider'
+            ? cover.divider_width
+            : key === 'badge'
+              ? cover.badge_width ?? 76
+              : cover.footer_width ?? 86;
+        coverResizeRef.current = {
+          key,
+          handle,
+          startClientX: e.clientX,
+          startClientY: e.clientY,
+          origScale: curScale,
+          origWidthVal,
+          unscaledW,
+          unscaledH,
+        };
+        setActiveResizeKey(key);
+      };
+
+      const cornerStyle = (extra: React.CSSProperties): React.CSSProperties => ({
+        ...extra,
+        transform: `scale(${invScale})`,
+      });
+
+      const corners: {
+        id: 'nw' | 'ne' | 'sw' | 'se';
+        pos: string;
+        cursor: string;
+      }[] = [
+        { id: 'nw', pos: '-top-1.5 -left-1.5', cursor: 'cursor-nwse-resize' },
+        { id: 'ne', pos: '-top-1.5 -right-1.5', cursor: 'cursor-nesw-resize' },
+        { id: 'sw', pos: '-bottom-1.5 -left-1.5', cursor: 'cursor-nesw-resize' },
+        { id: 'se', pos: '-bottom-1.5 -right-1.5', cursor: 'cursor-nwse-resize' },
+      ];
+
+      const supportsWidthHandle =
+        key === 'divider' || key === 'badge' || key === 'footer';
+
+      return (
+        <>
+          <span
+            className="no-print pointer-events-none absolute -top-6 left-1/2 -translate-x-1/2 px-1.5 py-0.5 rounded bg-purple-700 text-white text-[9.5px] font-bold font-mono-tabular whitespace-nowrap shadow-xs z-50"
+            style={{ transform: `translateX(-50%) scale(${invScale})` }}
+          >
+            {Math.round(curScale * 100)}%
+          </span>
+          {corners.map((c) => (
+            <span
+              key={c.id}
+              onPointerDown={(e) => startResize(c.id, e)}
+              onClick={(e) => e.stopPropagation()}
+              title="Tarik sudut untuk perbesar / perkecil"
+              style={cornerStyle({})}
+              className={`no-print absolute ${c.pos} w-3 h-3 rounded-[3px] bg-white border-2 border-purple-600 shadow-sm hover:bg-purple-100 z-50 ${c.cursor}`}
+            />
+          ))}
+          {supportsWidthHandle && (
+            <>
+              <span
+                onPointerDown={(e) => startResize('w', e)}
+                onClick={(e) => e.stopPropagation()}
+                title="Tarik samping kiri untuk ubah lebar"
+                style={{ transform: `translateY(-50%) scale(${invScale})` }}
+                className="no-print absolute top-1/2 -left-1.5 w-2 h-5 rounded-full bg-white border-2 border-purple-600 shadow-sm hover:bg-purple-100 cursor-ew-resize z-50"
+              />
+              <span
+                onPointerDown={(e) => startResize('e', e)}
+                onClick={(e) => e.stopPropagation()}
+                title="Tarik samping kanan untuk ubah lebar"
+                style={{ transform: `translateY(-50%) scale(${invScale})` }}
+                className="no-print absolute top-1/2 -right-1.5 w-2 h-5 rounded-full bg-white border-2 border-purple-600 shadow-sm hover:bg-purple-100 cursor-ew-resize z-50"
+              />
+            </>
+          )}
+        </>
+      );
+    };
+
+    const renderCoverQuickBar = () => {
+      const selMeta = selectedCoverEl
+        ? COVER_ELEMENT_META.find((m) => m.key === selectedCoverEl)
+        : null;
+      const selTransform = selectedCoverEl ? getCoverElTransform(selectedCoverEl) : null;
+      return (
+        <div
+          className="no-print w-full max-w-[810px] mb-2 px-2.5 py-2 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-purple-200 dark:border-purple-800/80 shadow-xs flex flex-wrap items-center justify-start gap-2 text-[11px]"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                const next = !coverDragMode;
+                setCoverDragMode(next);
+                if (!next) setSelectedCoverEl(null);
+              }}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
+                coverDragMode
+                  ? 'bg-purple-600 text-white shadow-xs'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <Move className="w-3.5 h-3.5" />
+              <span>Mode Geser Bebas: {coverDragMode ? 'AKTIF' : 'NONAKTIF'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              disabled={saving}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-bold cursor-pointer transition-colors disabled:opacity-60 ${
+                hasUnsavedChanges
+                  ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                  : 'bg-white dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-700 hover:bg-emerald-50'
+              }`}
+            >
+              {saving ? (
+                <Loader2 className="w-3 h-3 animate-spin" />
+              ) : hasUnsavedChanges ? (
+                <Save className="w-3 h-3" />
+              ) : (
+                <Check className="w-3 h-3" />
+              )}
+              <span>{saving ? 'Menyimpan...' : hasUnsavedChanges ? 'Simpan Sampul' : 'Tersimpan'}</span>
+            </button>
+            {coverDragMode && !selMeta && (
+              <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                Seret elemen untuk memindahkan, lalu tarik kotak sudutnya untuk memperbesar / memperkecil secara bebas.
+              </span>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-1.5">
+            {coverDragMode && selMeta && selTransform && selectedCoverEl && (
+              <>
+                <span className="px-2 py-0.5 rounded-md bg-purple-100 dark:bg-purple-950/60 text-purple-800 dark:text-purple-200 font-bold">
+                  {selMeta.label} ({selTransform.x}, {selTransform.y})
+                </span>
+                <div className="inline-flex items-center gap-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg p-0.5 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCoverElTransform(selectedCoverEl, { x: selTransform.x - 5 })
+                    }
+                    title="Geser kiri 5px"
+                    className="p-1 rounded hover:bg-white dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    <ArrowLeft className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCoverElTransform(selectedCoverEl, { y: selTransform.y - 5 })
+                    }
+                    title="Geser atas 5px"
+                    className="p-1 rounded hover:bg-white dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    <ArrowUp className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCoverElTransform(selectedCoverEl, { y: selTransform.y + 5 })
+                    }
+                    title="Geser bawah 5px"
+                    className="p-1 rounded hover:bg-white dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    <ArrowDown className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCoverElTransform(selectedCoverEl, { x: selTransform.x + 5 })
+                    }
+                    title="Geser kanan 5px"
+                    className="p-1 rounded hover:bg-white dark:hover:bg-slate-700 cursor-pointer"
+                  >
+                    <ArrowRight className="w-3 h-3" />
+                  </button>
+                </div>
+
+                {selectedCoverEl !== 'ornament_left' &&
+                  selectedCoverEl !== 'ornament_right' && (
+                    <button
+                      type="button"
+                      onClick={() => updateCoverElTransform(selectedCoverEl, { x: 0 })}
+                      title="Pusatkan horizontal (X = 0)"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 font-semibold cursor-pointer"
+                    >
+                      <Crosshair className="w-3 h-3 text-purple-600" />
+                      <span>Tengah</span>
+                    </button>
+                  )}
+
+                <div className="inline-flex items-center gap-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg px-1 py-0.5 border border-slate-200 dark:border-slate-700">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCoverElTransform(selectedCoverEl, {
+                        scale: Math.max(0.15, (selTransform.scale ?? 1) - 0.05),
+                      })
+                    }
+                    title="Perkecil elemen"
+                    className="px-1.5 py-0.5 rounded hover:bg-white dark:hover:bg-slate-700 font-bold cursor-pointer"
+                  >
+                    −
+                  </button>
+                  <input
+                    type="number"
+                    min={15}
+                    max={400}
+                    value={Math.round((selTransform.scale ?? 1) * 100)}
+                    onChange={(e) => {
+                      const pct = Number(e.target.value);
+                      if (Number.isFinite(pct) && pct > 0) {
+                        updateCoverElTransform(selectedCoverEl, { scale: pct / 100 });
+                      }
+                    }}
+                    title="Persentase ukuran elemen (%)"
+                    className="w-11 bg-transparent text-center font-mono-tabular text-[10.5px] focus:outline-none"
+                  />
+                  <span className="text-[10px] text-slate-500 pr-0.5">%</span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateCoverElTransform(selectedCoverEl, {
+                        scale: Math.min(4.0, (selTransform.scale ?? 1) + 0.05),
+                      })
+                    }
+                    title="Perbesar elemen"
+                    className="px-1.5 py-0.5 rounded hover:bg-white dark:hover:bg-slate-700 font-bold cursor-pointer"
+                  >
+                    +
+                  </button>
+                </div>
+
+                {selMeta.hasRotate && (
+                  <div className="inline-flex items-center gap-0.5 bg-slate-100 dark:bg-slate-800 rounded-lg px-1 py-0.5 border border-slate-200 dark:border-slate-700">
+                    <RotateCw className="w-3 h-3 text-slate-500 ml-0.5" />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateCoverElTransform(selectedCoverEl, {
+                          rotate: (selTransform.rotate ?? 0) - 10,
+                        })
+                      }
+                      className="px-1 py-0.5 rounded hover:bg-white dark:hover:bg-slate-700 font-bold cursor-pointer"
+                    >
+                      -10°
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateCoverElTransform(selectedCoverEl, {
+                          rotate: (selTransform.rotate ?? 0) + 10,
+                        })
+                      }
+                      className="px-1 py-0.5 rounded hover:bg-white dark:hover:bg-slate-700 font-bold cursor-pointer"
+                    >
+                      +10°
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => resetCoverElTransform(selectedCoverEl)}
+                  className="px-2 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 font-semibold cursor-pointer"
+                >
+                  Reset Elemen
+                </button>
+              </>
+            )}
+
+            {hasCustomCoverPositions && (
+              <button
+                type="button"
+                onClick={resetAllCoverPositions}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 font-semibold cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Reset Semua Posisi</span>
+              </button>
+            )}
+          </div>
+        </div>
+      );
+    };
+
+    const renderCoverLogos = () => {
+      if (!cover.show_logos) return null;
+      const showLeft =
+        cover.logo_layout !== 'right_only' && Boolean(draft.logo_kiri?.trim());
+      const showRight =
+        cover.logo_layout !== 'left_only' && Boolean(draft.logo_kanan?.trim());
+      if (!showLeft && !showRight) return null;
+      const logoSize = Math.min(isLandscape ? 88 : 180, Math.max(36, cover.logo_size));
+      return (
+        <div
+          className="flex items-center justify-center"
+          style={{ gap: `${cover.logo_gap}px` }}
+        >
+          {showLeft && (
+            <div
+              className="flex items-center justify-center shrink-0"
+              style={{ width: `${logoSize}px`, height: `${logoSize}px` }}
+            >
               <SmartPhoto
                 src={draft.logo_kiri}
-                alt="Lambang Sekolah"
-                className="w-full h-full object-contain"
+                alt="Logo Kiri"
+                className="w-full h-full object-contain pointer-events-none"
+              />
+            </div>
+          )}
+          {showRight && (
+            <div
+              className="flex items-center justify-center shrink-0"
+              style={{ width: `${logoSize}px`, height: `${logoSize}px` }}
+            >
+              <SmartPhoto
+                src={draft.logo_kanan}
+                alt="Logo Kanan"
+                className="w-full h-full object-contain pointer-events-none"
               />
             </div>
           )}
         </div>
+      );
+    };
 
-        <div className="max-w-md mx-auto border border-slate-800 p-5 text-[11pt] space-y-2">
-          <div className="flex">
-            <span className="w-40 font-semibold">Satuan Pendidikan</span>
-            <span>: {draft.nama_sekolah}</span>
+    if (cover.style === 'classic_formal') {
+      const logosDrag = makeCoverElProps('logos');
+      const titleDrag = makeCoverElProps('title');
+      const subDrag = makeCoverElProps('subtitle');
+      const metaDrag = makeCoverElProps('student_meta');
+      const footerDrag = makeCoverElProps('footer');
+      return (
+        <div key={`sampul${keySuffix}`} className="flex flex-col items-center">
+          {renderSheetControlStrip(
+            'sampul',
+            scopedStudent ? `Halaman Sampul — ${scopedStudent.nama_lengkap}` : 'Halaman Sampul'
+          )}
+          {renderCoverQuickBar()}
+          <div
+            className={getPageClass('sampul', 'relative overflow-hidden flex flex-col justify-between')}
+            style={{ ...getPageStyle(), fontFamily: coverFontStack }}
+            onClick={() => {
+              if (Date.now() - justFinishedCoverActionRef.current < 300) return;
+              if (coverDragMode) setSelectedCoverEl(null);
+            }}
+          >
+            {activeDragKey && coverSnappedX && (
+              <div
+                className="no-print pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 border-l-2 border-dashed border-purple-500/80 z-40"
+                aria-hidden="true"
+              />
+            )}
+            <div style={{ paddingTop: `${isLandscape ? 12 : cover.top_padding_mm}mm` }}>
+              <div className="text-center space-y-3 flex flex-col items-center">
+                {cover.subtitle_line1 && (
+                  <p
+                    className={`font-bold tracking-widest uppercase text-slate-700 px-2 py-0.5 ${subDrag.className}`}
+                    style={{
+                      ...subDrag.style,
+                      fontSize: `${Math.max(10, Math.round(cover.subtitle_size * 0.72))}pt`,
+                    }}
+                    onClick={subDrag.onClick}
+                    onPointerDown={subDrag.onPointerDown}
+                    title={subDrag.title}
+                  >
+                    {cover.subtitle_line1}
+                    {renderResizeHandles('subtitle')}
+                  </p>
+                )}
+                <h1
+                  className={`font-bold tracking-tight leading-tight px-3 py-1 ${titleDrag.className}`}
+                  style={{
+                    ...titleDrag.style,
+                    color: cover.title_color,
+                    fontSize: `${Math.round((cover.title_top_size + cover.title_main_size) * 0.34)}pt`,
+                  }}
+                  onClick={titleDrag.onClick}
+                  onPointerDown={titleDrag.onPointerDown}
+                  title={titleDrag.title}
+                >
+                  {[cover.title_top, cover.title_main].filter(Boolean).join(' ')}
+                  {renderResizeHandles('title')}
+                </h1>
+                {yearText && (
+                  <p
+                    className="font-semibold text-slate-700"
+                    style={{ fontSize: `${Math.max(10, Math.round(cover.year_size * 0.75))}pt` }}
+                  >
+                    {yearText}
+                  </p>
+                )}
+              </div>
+
+              <div
+                className={`my-10 inline-flex justify-center w-full ${logosDrag.className}`}
+                style={logosDrag.style}
+                onClick={logosDrag.onClick}
+                onPointerDown={logosDrag.onPointerDown}
+                title={logosDrag.title}
+              >
+                {renderCoverLogos()}
+                {renderResizeHandles('logos')}
+              </div>
+
+              <div
+                className={`max-w-md mx-auto border border-slate-800 p-5 text-[11pt] space-y-2 ${metaDrag.className}`}
+                style={metaDrag.style}
+                onClick={metaDrag.onClick}
+                onPointerDown={metaDrag.onPointerDown}
+                title={metaDrag.title}
+              >
+                {renderResizeHandles('student_meta')}
+                <div className="flex">
+                  <span className="w-40 font-semibold">Satuan Pendidikan</span>
+                  <span>: {draft.nama_sekolah}</span>
+                </div>
+                {badgeText && (
+                  <div className="flex">
+                    <span className="w-40 font-semibold">Nama Guru Wali</span>
+                    <span>: {badgeText}</span>
+                  </div>
+                )}
+                <div className="flex">
+                  <span className="w-40 font-semibold">NIP / NUPTK</span>
+                  <span>: {activeReportUser?.nip || draft.nip_guru_wali || '-'}</span>
+                </div>
+                <div className="flex">
+                  <span className="w-40 font-semibold">
+                    {scopedStudent ? 'Murid Dampingan' : 'Jumlah Dampingan'}
+                  </span>
+                  <span>
+                    :{' '}
+                    {scopedStudent
+                      ? `${scopedStudent.nama_lengkap} (${scopedStudent.kelas})`
+                      : `${activeSheetStudents.length} Murid Aktif`}
+                  </span>
+                </div>
+                <div className="flex">
+                  <span className="w-40 font-semibold">Tahun Ajaran</span>
+                  <span>: {draft.tahun_ajaran}</span>
+                </div>
+              </div>
+            </div>
+
+            <div
+              className={`text-center pt-6 border-t border-slate-300 space-y-0.5 ${footerDrag.className}`}
+              style={footerDrag.style}
+              onClick={footerDrag.onClick}
+              onPointerDown={footerDrag.onPointerDown}
+              title={footerDrag.title}
+            >
+              {renderResizeHandles('footer')}
+              {footerLines.map((line, i) => (
+                <p
+                  key={i}
+                  className={i < 3 ? 'font-bold' : ''}
+                  style={{ fontSize: `${Math.max(8, cover.footer_size - (i >= 3 ? 1 : 0))}pt` }}
+                >
+                  {line}
+                </p>
+              ))}
+            </div>
           </div>
-          <div className="flex">
-            <span className="w-40 font-semibold">Nama Guru Wali</span>
-            <span>: {draft.nama_guru_wali}</span>
+        </div>
+      );
+    }
+
+    const scale = isLandscape ? 0.76 : 1;
+    const topPad = isLandscape ? Math.min(12, cover.top_padding_mm) : cover.top_padding_mm;
+    const ornLeftDrag = makeCoverElProps('ornament_left', 'bottom left', {
+      width: isLandscape ? '48mm' : '64mm',
+      height: isLandscape ? '48mm' : '64mm',
+    });
+    const ornRightDrag = makeCoverElProps('ornament_right', 'bottom right', {
+      width: isLandscape ? '64mm' : '86mm',
+      height: isLandscape ? '28mm' : '38mm',
+    });
+    const logosDrag = makeCoverElProps('logos');
+    const titleDrag = makeCoverElProps('title');
+    const dividerDrag = makeCoverElProps('divider');
+    const subtitleDrag = makeCoverElProps('subtitle');
+    const badgeDrag = makeCoverElProps('badge', 'center center', {
+      minWidth: `${Math.min(
+        96,
+        Math.max(25, Math.round((cover.badge_width ?? 76) * (isLandscape ? 0.85 : 1)))
+      )}%`,
+      maxWidth: '96%',
+      backgroundColor: cover.badge_bg_color,
+      color: cover.badge_text_color,
+    });
+    const studentMetaDrag = makeCoverElProps('student_meta');
+    const footerDrag = makeCoverElProps('footer', 'center center', {
+      maxWidth: `${Math.min(
+        96,
+        Math.max(30, Math.round((cover.footer_width ?? 86) * (isLandscape ? 0.92 : 1)))
+      )}%`,
+      paddingBottom: isLandscape ? '3mm' : '5mm',
+    });
+
+    return (
+      <div key={`sampul${keySuffix}`} className="flex flex-col items-center">
+        {renderSheetControlStrip(
+          'sampul',
+          scopedStudent ? `Halaman Sampul — ${scopedStudent.nama_lengkap}` : 'Halaman Sampul'
+        )}
+        {renderCoverQuickBar()}
+        <div
+          className={getPageClass(
+            'sampul',
+            'relative overflow-hidden flex flex-col justify-between'
+          )}
+          style={{
+            ...getPageStyle(),
+            fontFamily: coverFontStack,
+          }}
+          onClick={() => {
+            if (Date.now() - justFinishedCoverActionRef.current < 300) return;
+            if (coverDragMode) setSelectedCoverEl(null);
+          }}
+        >
+          {/* Vertical center alignment snap guide */}
+          {activeDragKey && coverSnappedX && (
+            <div
+              className="no-print pointer-events-none absolute inset-y-0 left-1/2 -translate-x-1/2 border-l-2 border-dashed border-purple-500/80 z-40"
+              aria-hidden="true"
+            />
+          )}
+
+          {/* Decorative Corner Graphics (Modern Ornamental Style) */}
+          {cover.show_decorations && (
+            <>
+              {/* Bottom-Left Purple + Gold Curved Ornament */}
+              <div
+                className={`absolute bottom-0 left-0 z-10 ${
+                  coverDragMode
+                    ? ornLeftDrag.className
+                    : 'pointer-events-none select-none'
+                }`}
+                style={ornLeftDrag.style}
+                onClick={ornLeftDrag.onClick}
+                onPointerDown={ornLeftDrag.onPointerDown}
+                title={ornLeftDrag.title}
+              >
+                <svg
+                  viewBox="0 0 260 260"
+                  className="w-full h-full pointer-events-none select-none"
+                  aria-hidden="true"
+                >
+                  {/* Outer purple curved dome */}
+                  <path
+                    d="M 0 38 C 122 40 198 130 198 260 L 0 260 Z"
+                    fill={cover.accent_color}
+                  />
+                  {/* Golden curved band */}
+                  <path
+                    d="M 0 70 C 102 72 174 146 174 260"
+                    fill="none"
+                    stroke={cover.secondary_color}
+                    strokeWidth="10"
+                  />
+                  {/* Outer dashed golden ring */}
+                  <path
+                    d="M 0 42 C 138 46 218 134 218 260"
+                    fill="none"
+                    stroke={cover.secondary_color}
+                    strokeWidth="3.2"
+                    strokeDasharray="10 10"
+                    strokeLinecap="round"
+                  />
+                  {/* Small accent circle dot */}
+                  <circle cx="198" cy="182" r="14" fill={cover.accent_color} />
+                </svg>
+                {renderResizeHandles('ornament_left')}
+              </div>
+
+              {/* Bottom-Right Diagonal Geometric Ribbon Stripes */}
+              <div
+                className={`absolute bottom-0 right-0 z-10 ${
+                  coverDragMode
+                    ? ornRightDrag.className
+                    : 'pointer-events-none select-none'
+                }`}
+                style={ornRightDrag.style}
+                onClick={ornRightDrag.onClick}
+                onPointerDown={ornRightDrag.onPointerDown}
+                title={ornRightDrag.title}
+              >
+                <svg
+                  viewBox="0 0 340 150"
+                  className="w-full h-full pointer-events-none select-none"
+                  aria-hidden="true"
+                >
+                  <polyline
+                    points="45,150 150,56 226,56 290,0"
+                    fill="none"
+                    stroke={cover.accent_color}
+                    strokeWidth="4"
+                    strokeLinejoin="miter"
+                  />
+                  <polyline
+                    points="120,150 185,92 252,92 340,14"
+                    fill="none"
+                    stroke={cover.accent_color}
+                    strokeWidth="2.8"
+                    strokeLinejoin="miter"
+                  />
+                  <polygon
+                    points="296,0 318,0 266,46 244,46"
+                    fill={cover.accent_color}
+                  />
+                  <polygon
+                    points="272,150 340,88 340,104 289,150"
+                    fill={cover.accent_color}
+                    opacity="0.88"
+                  />
+                </svg>
+                {renderResizeHandles('ornament_right')}
+              </div>
+            </>
+          )}
+
+          {/* Top & Center Content */}
+          <div
+            className="relative z-10 flex flex-col items-center text-center"
+            style={{ paddingTop: `${topPad}mm` }}
+          >
+            {/* Top Centered Dual Logos */}
+            {cover.show_logos && (
+              <div
+                className={`${isLandscape ? 'mb-3' : 'mb-7'} px-2 py-1 ${logosDrag.className}`}
+                style={logosDrag.style}
+                onClick={logosDrag.onClick}
+                onPointerDown={logosDrag.onPointerDown}
+                title={logosDrag.title}
+              >
+                {renderCoverLogos()}
+                {renderResizeHandles('logos')}
+              </div>
+            )}
+
+            {/* Bold 2-Line Display Title */}
+            <div
+              className={`space-y-0.5 px-3 py-1 ${titleDrag.className}`}
+              style={titleDrag.style}
+              onClick={titleDrag.onClick}
+              onPointerDown={titleDrag.onPointerDown}
+              title={titleDrag.title}
+            >
+              {cover.title_top && (
+                <h2
+                  className="font-bold uppercase tracking-wide leading-[1.06]"
+                  style={{
+                    color: cover.title_color,
+                    fontSize: `${Math.round(cover.title_top_size * scale)}pt`,
+                  }}
+                >
+                  {cover.title_top}
+                </h2>
+              )}
+              {cover.title_main && (
+                <h1
+                  className="font-bold uppercase tracking-wide leading-[1.05]"
+                  style={{
+                    color: cover.title_color,
+                    fontSize: `${Math.round(cover.title_main_size * scale)}pt`,
+                  }}
+                >
+                  {cover.title_main}
+                </h1>
+              )}
+              {renderResizeHandles('title')}
+            </div>
+
+            {/* Horizontal Rounded Accent Divider */}
+            {cover.show_divider && (
+              <div
+                className={`py-2 px-3 ${dividerDrag.className}`}
+                style={{
+                  ...dividerDrag.style,
+                  marginTop: isLandscape ? '4px' : '8px',
+                  marginBottom: isLandscape ? '6px' : '14px',
+                }}
+                onClick={dividerDrag.onClick}
+                onPointerDown={dividerDrag.onPointerDown}
+                title={dividerDrag.title}
+              >
+                <div
+                  className="rounded-full"
+                  style={{
+                    width: `${Math.round(cover.divider_width * scale)}px`,
+                    height: `${Math.min(14, Math.max(2, cover.divider_height ?? 5))}px`,
+                    backgroundColor: cover.accent_color,
+                  }}
+                />
+                {renderResizeHandles('divider')}
+              </div>
+            )}
+
+            {/* Subtitle + Year */}
+            <div
+              className={`${isLandscape ? 'space-y-0.5' : 'space-y-1'} px-3 py-1 ${subtitleDrag.className}`}
+              style={subtitleDrag.style}
+              onClick={subtitleDrag.onClick}
+              onPointerDown={subtitleDrag.onPointerDown}
+              title={subtitleDrag.title}
+            >
+              {cover.subtitle_line1 && (
+                <p
+                  className="font-semibold tracking-wide"
+                  style={{
+                    color: cover.title_color,
+                    fontSize: `${Math.round(cover.subtitle_size * scale)}pt`,
+                    marginTop: cover.show_divider ? '0px' : '16px',
+                  }}
+                >
+                  {cover.subtitle_line1}
+                </p>
+              )}
+              {yearText && (
+                <p
+                  className="font-semibold"
+                  style={{
+                    color: cover.title_color,
+                    fontSize: `${Math.round(cover.year_size * scale)}pt`,
+                  }}
+                >
+                  {yearText}
+                </p>
+              )}
+              {renderResizeHandles('subtitle')}
+            </div>
+
+            {/* Middle Rounded Pill Badge (Author / Guru Wali Name) */}
+            {badgeText && (
+              <div
+                className={`inline-flex flex-col items-center justify-center rounded-full px-10 ${
+                  isLandscape ? 'my-5 py-2' : 'my-14 py-3'
+                } ${badgeDrag.className}`}
+                style={badgeDrag.style}
+                onClick={badgeDrag.onClick}
+                onPointerDown={badgeDrag.onPointerDown}
+                title={badgeDrag.title}
+              >
+                <span
+                  className="font-bold leading-snug text-center"
+                  style={{ fontSize: `${Math.round(cover.badge_size * scale)}pt` }}
+                >
+                  {badgeText}
+                </span>
+                {cover.badge_subtext?.trim() && (
+                  <span
+                    className="font-semibold opacity-85 text-center"
+                    style={{ fontSize: `${Math.max(8.5, Math.round(cover.badge_size * 0.58 * scale))}pt` }}
+                  >
+                    {cover.badge_subtext}
+                  </span>
+                )}
+                {renderResizeHandles('badge')}
+              </div>
+            )}
+
+            {/* Optional Student / Group Metadata Strip */}
+            {cover.show_student_meta && (
+              <div
+                className={`mt-1 px-5 py-2 rounded-xl border border-slate-200 bg-slate-50/85 text-[10pt] text-slate-700 font-medium ${studentMetaDrag.className}`}
+                style={studentMetaDrag.style}
+                onClick={studentMetaDrag.onClick}
+                onPointerDown={studentMetaDrag.onPointerDown}
+                title={studentMetaDrag.title}
+              >
+                {scopedStudent
+                  ? `Murid Dampingan: ${scopedStudent.nama_lengkap} (${scopedStudent.kelas})`
+                  : `Jumlah Murid Dampingan: ${activeSheetStudents.length} Murid Aktif`}
+                {renderResizeHandles('student_meta')}
+              </div>
+            )}
           </div>
-          <div className="flex">
-            <span className="w-40 font-semibold">NIP / NUPTK</span>
-            <span>: {draft.nip_guru_wali}</span>
-          </div>
-          <div className="flex">
-            <span className="w-40 font-semibold">
-              {scopedStudent ? 'Murid Dampingan' : 'Jumlah Dampingan'}
-            </span>
-            <span>
-              :{' '}
-              {scopedStudent
-                ? `${scopedStudent.nama_lengkap} (${scopedStudent.kelas})`
-                : `${classStudentsForSheets.length} Murid Aktif`}
-            </span>
-          </div>
-          <div className="flex">
-            <span className="w-40 font-semibold">Tahun Ajaran</span>
-            <span>: {draft.tahun_ajaran}</span>
+
+          {/* Bottom Institution & Contact Block */}
+          <div
+            className={`relative z-20 text-center mx-auto px-3 py-1 ${footerDrag.className}`}
+            style={footerDrag.style}
+            onClick={footerDrag.onClick}
+            onPointerDown={footerDrag.onPointerDown}
+            title={footerDrag.title}
+          >
+            {renderResizeHandles('footer')}
+            {footerLines.map((line, idx) => {
+              const isHeaderLine = idx < 3;
+              const isSchoolLine = idx === 2;
+              const fontSizePt = isSchoolLine
+                ? Math.round((cover.footer_size + 1.5) * scale)
+                : isHeaderLine
+                  ? Math.round(cover.footer_size * scale)
+                  : Math.max(7.5, Math.round((cover.footer_size - 2.3) * scale));
+              return (
+                <p
+                  key={idx}
+                  className={isHeaderLine ? 'font-bold leading-snug tracking-tight' : 'font-normal leading-snug'}
+                  style={{
+                    color: cover.title_color,
+                    fontSize: `${fontSizePt}pt`,
+                    marginTop: idx === 3 ? '3px' : '0px',
+                  }}
+                >
+                  {line}
+                </p>
+              );
+            })}
           </div>
         </div>
       </div>
+    );
+  };
 
-      <div className="text-center pt-8 border-t border-slate-300 text-[10.5pt]">
-        <p className="font-bold">{draft.nama_sekolah}</p>
-        <p>Tahun Pelajaran {draft.tahun_ajaran}</p>
-      </div>
-    </div>
-    </div>
-  );
-
-  const renderSopPage = (scopedStudent?: WcStudent | null, keySuffix = '') => {
-    const sopStudents = scopedStudent ? [scopedStudent] : classStudentsForSheets;
+  const renderSopPage = (
+    scopedStudent?: WcStudent | null,
+    keySuffix = '',
+    bundleCtx?: LocalGuruRenderCtx
+  ) => {
+    const activeSheetStudents = bundleCtx ? bundleCtx.students : classStudentsForSheets;
+    const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const sopStudents = scopedStudent ? [scopedStudent] : activeSheetStudents;
     return (
     <div key={`sop${keySuffix}`} className="flex flex-col items-center">
       {renderSheetControlStrip(
@@ -905,19 +3050,27 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         </div>
       </div>
 
-      {renderSignatureBlock(getOrientation('sop'))}
+      {renderSignatureBlock(getOrientation('sop'), activeReportUser)}
     </div>
     </div>
     );
   };
 
-  const renderLampiranA = (st: WcStudent) => {
+  const renderLampiranA = (
+    st: WcStudent,
+    keySuffix = '',
+    bundleCtx?: LocalGuruRenderCtx
+  ) => {
+    const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const activeSelectedCount = bundleCtx
+      ? bundleCtx.selectedStudents.length
+      : selectedStudents.length;
     const choices: ('Kuliah' | 'Bekerja' | 'Gap-year')[] = ['Kuliah', 'Bekerja', 'Gap-year'];
     return (
-      <div key={`a-${st.id}`} className="flex flex-col items-center">
+      <div key={`a-${st.id}${keySuffix}`} className="flex flex-col items-center">
         {renderSheetControlStrip(
           'lampiran_a',
-          selectedStudents.length > 1
+          activeSelectedCount > 1
             ? `Lampiran A — ${st.nama_lengkap}`
             : 'Lampiran A — Identitas Murid'
         )}
@@ -1008,13 +3161,22 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           </div>
         </div>
 
-        {renderSignatureBlock(getOrientation('lampiran_a'))}
+        {renderSignatureBlock(getOrientation('lampiran_a'), activeReportUser)}
       </div>
       </div>
     );
   };
 
-  const renderLampiranB = (st: WcStudent) => {
+  const renderLampiranB = (
+    st: WcStudent,
+    keySuffix = '',
+    bundleCtx?: LocalGuruRenderCtx
+  ) => {
+    const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const activeDummyBundle = bundleCtx ? bundleCtx.dummyBundle : dummyBundle;
+    const activeSelectedCount = bundleCtx
+      ? bundleCtx.selectedStudents.length
+      : selectedStudents.length;
     const isAllPeriods = lampiranBPeriode === 'semua';
     const singleSnap = !isAllPeriods
       ? getSnapshotForPeriode(st.perkembangan, lampiranBPeriode)
@@ -1033,10 +3195,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     ];
 
     return (
-      <div key={`b-${st.id}`} className="flex flex-col items-center">
+      <div key={`b-${st.id}${keySuffix}`} className="flex flex-col items-center">
         {renderSheetControlStrip(
           'lampiran_b',
-          selectedStudents.length > 1
+          activeSelectedCount > 1
             ? `Lampiran B — ${st.nama_lengkap}`
             : 'Lampiran B — 5 Aspek Perkembangan'
         )}
@@ -1082,9 +3244,9 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   {EVALUASI_PERIODES.map((p) => (
                     <th key={p.value} className="border border-slate-800 px-2 py-1.5 text-left">
                       <div>{p.value === '1 Tahun' ? '1 Tahun (12 Bln)' : p.label}</div>
-                      {dummyBundle?.periodRanges[p.value] && (
+                      {activeDummyBundle?.periodRanges[p.value] && (
                         <div className="text-[7.2pt] font-normal text-slate-600">
-                          {dummyBundle.periodRanges[p.value]}
+                          {activeDummyBundle.periodRanges[p.value]}
                         </div>
                       )}
                     </th>
@@ -1146,16 +3308,22 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             </table>
           )}
 
-          {renderSignatureBlock(getOrientation('lampiran_b'))}
+          {renderSignatureBlock(getOrientation('lampiran_b'), activeReportUser)}
         </div>
       </div>
     );
   };
 
-  const renderLampiranC = (scopedStudent?: WcStudent | null, keySuffix = '') => {
+  const renderLampiranC = (
+    scopedStudent?: WcStudent | null,
+    keySuffix = '',
+    bundleCtx?: LocalGuruRenderCtx
+  ) => {
+    const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const activeSheetLogs = bundleCtx ? bundleCtx.logs : classLogsForSheets;
     const logsToShow = scopedStudent
-      ? classLogsForSheets.filter((l) => l.student_id === scopedStudent.id)
-      : classLogsForSheets;
+      ? activeSheetLogs.filter((l) => l.student_id === scopedStudent.id)
+      : activeSheetLogs;
     return (
     <div key={`c${keySuffix}`} className="flex flex-col items-center">
       {renderSheetControlStrip(
@@ -1239,14 +3407,21 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         </tbody>
       </table>
 
-      {renderSignatureBlock(getOrientation('lampiran_c'))}
+      {renderSignatureBlock(getOrientation('lampiran_c'), activeReportUser)}
     </div>
     </div>
     );
   };
 
-  const renderLampiranD = (scopedStudent?: WcStudent | null, keySuffix = '') => {
-    const attStudents = scopedStudent ? [scopedStudent] : classStudentsForSheets;
+  const renderLampiranD = (
+    scopedStudent?: WcStudent | null,
+    keySuffix = '',
+    bundleCtx?: LocalGuruRenderCtx
+  ) => {
+    const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const activeSheetStudents = bundleCtx ? bundleCtx.students : classStudentsForSheets;
+    const activeDummyBundle = bundleCtx ? bundleCtx.dummyBundle : dummyBundle;
+    const attStudents = scopedStudent ? [scopedStudent] : activeSheetStudents;
     return (
     <div key={`d${keySuffix}`} className="flex flex-col items-center">
       {renderSheetControlStrip(
@@ -1301,32 +3476,41 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         </tbody>
       </table>
 
-      {dummyBundle && (
+      {activeDummyBundle && (
         <div className="mt-3 p-2 border border-slate-400 bg-slate-50 text-[8pt] leading-snug">
           <span className="font-bold">Jadwal Sesi Pertemuan (Sesi 1–9): </span>
-          {dummyBundle.sessionDates.map((d, i) => `(${i + 1}) ${formatShortIdDate(d)}`).join(' · ')}
+          {activeDummyBundle.sessionDates.map((d, i) => `(${i + 1}) ${formatShortIdDate(d)}`).join(' · ')}
         </div>
       )}
 
-      {renderSignatureBlock(getOrientation('lampiran_d'))}
+      {renderSignatureBlock(getOrientation('lampiran_d'), activeReportUser)}
     </div>
     </div>
     );
   };
 
-  const renderLampiranE = (st: WcStudent) => {
-    const studentOwnPhotos = effectiveLogs.filter(
+  const renderLampiranE = (
+    st: WcStudent,
+    keySuffix = '',
+    bundleCtx?: LocalGuruRenderCtx
+  ) => {
+    const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const activeLogs = bundleCtx ? bundleCtx.logs : effectiveLogs;
+    const activeSelectedCount = bundleCtx
+      ? bundleCtx.selectedStudents.length
+      : selectedStudents.length;
+    const studentOwnPhotos = activeLogs.filter(
       (l) => l.foto_url && l.student_id === st.id
     );
     const docPhotos =
       studentOwnPhotos.length > 0
         ? studentOwnPhotos
-        : effectiveLogs.filter((l) => l.foto_url);
+        : activeLogs.filter((l) => l.foto_url);
     return (
-      <div key={`e-${st.id}`} className="flex flex-col items-center">
+      <div key={`e-${st.id}${keySuffix}`} className="flex flex-col items-center">
         {renderSheetControlStrip(
           'lampiran_e',
-          selectedStudents.length > 1
+          activeSelectedCount > 1
             ? `Lampiran E — ${st.nama_lengkap}`
             : 'Lampiran E — Dokumentasi & Form BK'
         )}
@@ -1419,88 +3603,113 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           </tbody>
         </table>
 
-        {renderSignatureBlock(getOrientation('lampiran_e'))}
+        {renderSignatureBlock(getOrientation('lampiran_e'), activeReportUser)}
       </div>
       </div>
     );
   };
 
   const renderPages = () => {
-    const tasks = buildPrintTasks(
-      selectedDoc,
-      selectedStudents,
-      activeStudent,
-      multiStudentOrder
-    );
-    let lastShownStudentId: string | null = null;
-
-    return tasks.map((task, idx) => {
-      const st = task.student;
-      const scopedSt = task.scopedStudentOnly ? st : null;
-      const suffix = st ? `-${st.id}-${idx}` : `-${idx}`;
-      const isPerPersonSheet =
-        task.scopedStudentOnly ||
-        task.sheet === 'lampiran_a' ||
-        task.sheet === 'lampiran_b' ||
-        task.sheet === 'lampiran_e';
-
-      const showStudentHeader =
-        selectedStudents.length > 1 &&
-        isPerPersonSheet &&
-        st &&
-        st.id !== lastShownStudentId;
-
-      if (isPerPersonSheet && st) {
-        lastShownStudentId = st.id;
-      } else if (!isPerPersonSheet) {
-        lastShownStudentId = null;
-      }
-
-      let sheetNode: React.ReactNode = null;
-      switch (task.sheet) {
-        case 'sampul':
-          sheetNode = renderSampulPage(scopedSt, suffix);
-          break;
-        case 'sop':
-          sheetNode = renderSopPage(scopedSt, suffix);
-          break;
-        case 'lampiran_a':
-          sheetNode = st ? renderLampiranA(st) : null;
-          break;
-        case 'lampiran_b':
-          sheetNode = st ? renderLampiranB(st) : null;
-          break;
-        case 'lampiran_c':
-          sheetNode = renderLampiranC(scopedSt, suffix);
-          break;
-        case 'lampiran_d':
-          sheetNode = renderLampiranD(scopedSt, suffix);
-          break;
-        case 'lampiran_e':
-          sheetNode = st ? renderLampiranE(st) : null;
-          break;
-      }
-
-      if (!sheetNode) return null;
-
-      return (
-        <React.Fragment key={`task-${task.sheet}${suffix}`}>
-          {showStudentHeader && st && (
-            <div className="no-print w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold shadow-xs">
-              <span>
-                Berkas Murid {(task.studentIndex ?? 0) + 1} / {selectedStudents.length}:{' '}
-                {st.nama_lengkap} ({st.kelas})
-              </span>
-              <span className="text-[10px] font-semibold opacity-90">
-                {multiStudentOrder === 'paket_per_orang'
-                  ? 'Urutan: 1 Paket Lengkap per Orang'
-                  : 'Urutan: Per Berkas (Lamp. A → B → E) per Orang'}
-              </span>
-            </div>
-          )}
-          {sheetNode}
-        </React.Fragment>
+    return guruRenderBundles.flatMap((bundleCtx, gIdx) => {
+      const targetStudents = bundleCtx.selectedStudents;
+      const fallbackStudent = targetStudents[0] ?? bundleCtx.students[0] ?? null;
+      const tasks = buildPrintTasks(
+        selectedDoc,
+        targetStudents,
+        fallbackStudent,
+        multiStudentOrder
       );
+      let lastShownStudentId: string | null = null;
+      const guruLabel = bundleCtx.reportUser?.nama || draft.nama_guru_wali || 'Guru Wali';
+
+      const taskNodes = tasks.map((task, idx) => {
+        const st = task.student;
+        const scopedSt = task.scopedStudentOnly ? st : null;
+        const suffix = st ? `-g${gIdx}-${st.id}-${idx}` : `-g${gIdx}-${idx}`;
+        const isPerPersonSheet =
+          task.scopedStudentOnly ||
+          task.sheet === 'lampiran_a' ||
+          task.sheet === 'lampiran_b' ||
+          task.sheet === 'lampiran_e';
+
+        const showStudentHeader =
+          targetStudents.length > 1 &&
+          isPerPersonSheet &&
+          st &&
+          st.id !== lastShownStudentId;
+
+        if (isPerPersonSheet && st) {
+          lastShownStudentId = st.id;
+        } else if (!isPerPersonSheet) {
+          lastShownStudentId = null;
+        }
+
+        let sheetNode: React.ReactNode = null;
+        switch (task.sheet) {
+          case 'sampul':
+            sheetNode = renderSampulPage(scopedSt, suffix, bundleCtx);
+            break;
+          case 'sop':
+            sheetNode = renderSopPage(scopedSt, suffix, bundleCtx);
+            break;
+          case 'lampiran_a':
+            sheetNode = st ? renderLampiranA(st, suffix, bundleCtx) : null;
+            break;
+          case 'lampiran_b':
+            sheetNode = st ? renderLampiranB(st, suffix, bundleCtx) : null;
+            break;
+          case 'lampiran_c':
+            sheetNode = renderLampiranC(scopedSt, suffix, bundleCtx);
+            break;
+          case 'lampiran_d':
+            sheetNode = renderLampiranD(scopedSt, suffix, bundleCtx);
+            break;
+          case 'lampiran_e':
+            sheetNode = st ? renderLampiranE(st, suffix, bundleCtx) : null;
+            break;
+        }
+
+        if (!sheetNode) return null;
+
+        return (
+          <React.Fragment key={`task-g${gIdx}-${task.sheet}${suffix}`}>
+            {showStudentHeader && st && (
+              <div className="no-print w-full flex items-center justify-between gap-2 px-3 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold shadow-xs">
+                <span>
+                  Berkas Murid {(task.studentIndex ?? 0) + 1} / {targetStudents.length}:{' '}
+                  {st.nama_lengkap} ({st.kelas})
+                </span>
+                <span className="text-[10px] font-semibold opacity-90">
+                  {multiStudentOrder === 'paket_per_orang'
+                    ? 'Urutan: 1 Paket Lengkap per Orang'
+                    : 'Urutan: Per Berkas (Lamp. A → B → E) per Orang'}
+                </span>
+              </div>
+            )}
+            {sheetNode}
+          </React.Fragment>
+        );
+      });
+
+      if (guruRenderBundles.length <= 1) return taskNodes;
+
+      return [
+        <div
+          key={`guru-banner-${gIdx}-${bundleCtx.reportUser?.id || gIdx}`}
+          className="no-print w-full flex flex-wrap items-center justify-between gap-2 px-4 py-2 rounded-xl bg-indigo-700 text-white text-xs font-bold shadow-sm"
+        >
+          <span className="inline-flex items-center gap-2">
+            <UserCheck className="w-4 h-4 shrink-0" />
+            <span>
+              Guru Wali {gIdx + 1} / {guruRenderBundles.length}: {guruLabel}
+            </span>
+          </span>
+          <span className="text-[11px] font-medium opacity-90">
+            NIP: {bundleCtx.reportUser?.nip || '-'} · {bundleCtx.students.length} Murid Dampingan
+          </span>
+        </div>,
+        ...taskNodes,
+      ];
     });
   };
 
@@ -1651,6 +3860,18 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             <span>
               Dokumen: <strong className="text-blue-700 dark:text-blue-300">{selectedDocLabel}</strong>
             </span>
+            {isAdmin && guruWaliList.length > 0 && (
+              <span>
+                Guru Wali:{' '}
+                <strong className="text-indigo-700 dark:text-indigo-300">
+                  {isPerGuruMode
+                    ? selectedGurus.length === 1
+                      ? selectedGurus[0].nama
+                      : `${selectedGurus.length} dari ${guruWaliList.length} guru`
+                    : 'Semua Sekolah (Admin)'}
+                </strong>
+              </span>
+            )}
             <span>
               Murid Terpilih:{' '}
               <strong>
@@ -1681,6 +3902,164 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 ))}
               </select>
             </div>
+
+            {/* Admin Multi-Select Guru Wali Picker */}
+            {isAdmin && guruWaliList.length > 0 && (
+              <div className="relative">
+                <span className="block text-[10px] font-bold uppercase tracking-wide text-indigo-600 dark:text-indigo-400 mb-1">
+                  Pilih Guru Wali Dicetak ({isPerGuruMode ? `${selectedGurus.length}/${guruWaliList.length}` : 'Semua'})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setGuruPickerOpen((o) => !o)}
+                  className={`inline-flex items-center justify-between gap-2 min-w-[230px] max-w-[320px] px-3 py-2 rounded-xl text-xs font-semibold border cursor-pointer transition-colors ${
+                    guruPickerOpen
+                      ? 'bg-indigo-50 dark:bg-indigo-950/50 border-indigo-400 dark:border-indigo-700 text-indigo-800 dark:text-indigo-200'
+                      : 'bg-indigo-50/60 dark:bg-indigo-950/30 border-indigo-200 dark:border-indigo-800 text-indigo-900 dark:text-indigo-100 hover:bg-indigo-100/70 dark:hover:bg-indigo-900/40'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1.5 min-w-0">
+                    <UserCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                    <span className="truncate">{guruButtonLabel}</span>
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 text-indigo-500 shrink-0 transition-transform ${
+                      guruPickerOpen ? 'rotate-180' : ''
+                    }`}
+                  />
+                </button>
+
+                {guruPickerOpen && (
+                  <div className="absolute left-0 mt-1.5 w-80 sm:w-[400px] rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl z-40 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-slate-900 dark:text-white">
+                        Pilih Guru Wali yang Akan Dicetak
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setGuruPickerOpen(false)}
+                        className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 cursor-pointer"
+                        aria-label="Tutup daftar guru wali"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                      <input
+                        type="text"
+                        value={guruSearchQuery}
+                        onChange={(e) => setGuruSearchQuery(e.target.value)}
+                        placeholder="Cari nama atau NIP Guru Wali..."
+                        className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 focus:outline-none focus:border-indigo-500"
+                      />
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={selectAllGurus}
+                        className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 cursor-pointer"
+                      >
+                        Pilih Semua Guru ({guruWaliList.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const first = selectedGurus[0] ?? guruWaliList[0];
+                          if (first) selectSingleGuruOnly(first);
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                      >
+                        1 Guru Saja
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setGuruScopeMode('all_school')}
+                        className={`px-2.5 py-1 rounded-lg border text-[11px] font-semibold cursor-pointer ${
+                          guruScopeMode === 'all_school'
+                            ? 'bg-slate-900 text-white border-slate-900 dark:bg-slate-100 dark:text-slate-900'
+                            : 'bg-white dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200'
+                        }`}
+                      >
+                        Gabungan Sekolah (Admin)
+                      </button>
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl">
+                      {filteredPickerGurus.map((g) => {
+                        const isChecked =
+                          guruScopeMode === 'selected_gurus' && selectedGuruIds.includes(g.id);
+                        const gCount = students.filter((st) => doesStudentBelongToGuru(st, g)).length;
+                        return (
+                          <div
+                            key={g.id}
+                            className={`flex items-center justify-between gap-2 px-3 py-2 transition-colors ${
+                              isChecked
+                                ? 'bg-indigo-50/80 dark:bg-indigo-950/35'
+                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleGuruSelection(g)}
+                              className="flex items-center gap-2.5 min-w-0 flex-1 text-left cursor-pointer"
+                            >
+                              <span
+                                className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 ${
+                                  isChecked
+                                    ? 'bg-indigo-600 border-indigo-600 text-white'
+                                    : 'bg-white dark:bg-slate-900 border-slate-300 dark:border-slate-600'
+                                }`}
+                              >
+                                {isChecked && <Check className="w-3 h-3" />}
+                              </span>
+                              <div className="min-w-0">
+                                <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                                  {g.nama}
+                                </p>
+                                <p className="text-[10px] text-slate-500 dark:text-slate-400 truncate">
+                                  NIP {g.nip || '-'} · {gCount} Murid Dampingan
+                                </p>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => selectSingleGuruOnly(g)}
+                              className="px-2 py-1 rounded-md bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[10px] font-semibold text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 cursor-pointer shrink-0"
+                              title={`Cetak khusus laporan ${g.nama}`}
+                            >
+                              Pilih Ini
+                            </button>
+                          </div>
+                        );
+                      })}
+                      {filteredPickerGurus.length === 0 && (
+                        <p className="px-3 py-4 text-center text-xs text-slate-500">
+                          Tidak ada Guru Wali yang cocok dengan pencarian.
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                        {guruScopeMode === 'selected_gurus'
+                          ? `${selectedGurus.length} guru dipilih — sampul, SOP & TTD otomatis memakai nama tiap guru`
+                          : 'Mode gabungan: semua murid ditampilkan dalam 1 berkas Admin'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setGuruPickerOpen(false)}
+                        className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer shrink-0"
+                      >
+                        Tutup
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Multi-Select Student Picker */}
             <div className="relative" ref={studentPickerRef}>
@@ -1808,6 +4187,15 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                         Tidak ada murid yang cocok dengan pencarian.
                       </p>
                     )}
+                  </div>
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => setStudentPickerOpen(false)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 text-white text-[11px] font-semibold cursor-pointer"
+                    >
+                      Tutup
+                    </button>
                   </div>
                 </div>
               )}
@@ -1965,12 +4353,47 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
             <button
               type="button"
+              onClick={() =>
+                setDraft((p) => ({
+                  ...p,
+                  ttd_show_images: !(p.ttd_show_images !== false),
+                }))
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                draft.ttd_show_images !== false
+                  ? 'border-emerald-200 dark:border-emerald-800 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+              title="Pilih apakah gambar TTD & Stempel muncul saat mencetak atau disembunyikan"
+            >
+              {draft.ttd_show_images !== false ? (
+                <Eye className="w-3.5 h-3.5" />
+              ) : (
+                <EyeOff className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {draft.ttd_show_images !== false
+                  ? 'Gambar TTD & Stempel: Muncul'
+                  : 'Tanpa TTD & Stempel'}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onClick={handleSave}
               disabled={saving}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-slate-700 hover:bg-slate-800 text-white text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-white text-xs font-semibold cursor-pointer disabled:opacity-60 whitespace-nowrap transition-colors ${
+                hasUnsavedChanges
+                  ? 'bg-emerald-600 hover:bg-emerald-700 shadow-xs'
+                  : 'bg-slate-900 dark:bg-slate-700 hover:bg-slate-800'
+              }`}
             >
-              {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-              <span>Simpan Format</span>
+              {saving ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              <span>{hasUnsavedChanges ? 'Simpan Perubahan' : 'Simpan Format'}</span>
             </button>
 
             <button
@@ -2177,7 +4600,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     selectedStudents,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
-                    currentUser,
+                    currentUser: primaryReportUser,
+                    guruBundles: exportGuruBundles,
                   },
                   true
                 )
@@ -2226,7 +4650,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     selectedStudents,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
-                    currentUser,
+                    currentUser: primaryReportUser,
+                    guruBundles: exportGuruBundles,
                   },
                   false
                 )
@@ -2252,7 +4677,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     multiStudentOrder,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
-                    currentUser,
+                    currentUser: primaryReportUser,
+                    guruBundles: exportGuruBundles,
                   });
                 } catch (err) {
                   setPrintError(
@@ -2287,7 +4713,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     multiStudentOrder,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
-                    currentUser,
+                    currentUser: primaryReportUser,
+                    guruBundles: exportGuruBundles,
                   });
                 } catch (err) {
                   setPrintError(
@@ -2566,6 +4993,850 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                         </div>
                       </div>
                     )}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* 1B. Pengaturan Sampul / Cover Laporan (Bebas Atur) */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => toggleSection('sampul')}
+                className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50/70 dark:bg-slate-800/40 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 text-left cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <h3 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <BookOpen className="w-3.5 h-3.5 text-purple-600 shrink-0" />
+                    <span>Desain &amp; Isi Sampul Laporan (Bebas Atur)</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {currentCover.style === 'modern_ornament' ? 'Modern Dekoratif' : 'Klasik Resmi'} ·{' '}
+                    {currentCover.title_top} {currentCover.title_main}
+                  </p>
+                </div>
+                {openSections.sampul ? (
+                  <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                )}
+              </button>
+              {openSections.sampul && (
+                <div className="p-3.5 space-y-3.5 border-t border-slate-200 dark:border-slate-800">
+                  {/* Gaya Sampul & Reset */}
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
+                      <button
+                        type="button"
+                        onClick={() => updateCover({ style: 'modern_ornament' })}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                          currentCover.style === 'modern_ornament'
+                            ? 'bg-purple-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Modern Dekoratif
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => updateCover({ style: 'classic_formal' })}
+                        className={`px-2.5 py-1 rounded-md text-[11px] font-semibold cursor-pointer ${
+                          currentCover.style === 'classic_formal'
+                            ? 'bg-blue-600 text-white'
+                            : 'text-slate-600 dark:text-slate-300'
+                        }`}
+                      >
+                        Klasik Resmi
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => updateCover({ ...DEFAULT_COVER_CONFIG })}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 cursor-pointer"
+                      title="Kembalikan pengaturan sampul ke bawaan"
+                    >
+                      <RotateCcw className="w-3 h-3" />
+                      <span>Reset Sampul</span>
+                    </button>
+                  </div>
+
+                  {/* Preset Warna & Palet Bebas */}
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                        Tema &amp; Warna Sampul
+                      </span>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {COVER_COLOR_PRESETS.map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() =>
+                              updateCover({
+                                accent_color: preset.accent,
+                                secondary_color: preset.secondary,
+                                badge_bg_color: preset.pillBg,
+                                badge_text_color: preset.pillText,
+                                title_color: preset.titleColor,
+                              })
+                            }
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10px] font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                            title={`Terapkan tema ${preset.label}`}
+                          >
+                            <span
+                              className="w-2.5 h-2.5 rounded-full border border-black/10"
+                              style={{ backgroundColor: preset.accent }}
+                            />
+                            <span>{preset.label}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {[
+                        { key: 'accent_color', label: 'Aksen Utama' },
+                        { key: 'secondary_color', label: 'Aksen Emas/2' },
+                        { key: 'badge_bg_color', label: 'Latar Nama' },
+                        { key: 'badge_text_color', label: 'Teks Nama' },
+                        { key: 'title_color', label: 'Teks Judul' },
+                      ].map((item) => {
+                        const fieldKey = item.key as
+                          | 'accent_color'
+                          | 'secondary_color'
+                          | 'badge_bg_color'
+                          | 'badge_text_color'
+                          | 'title_color';
+                        return (
+                          <label
+                            key={item.key}
+                            className="flex items-center justify-between gap-1.5 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10.5px] font-semibold cursor-pointer"
+                          >
+                            <span className="truncate">{item.label}</span>
+                            <input
+                              type="color"
+                              value={currentCover[fieldKey]}
+                              onChange={(e) => updateCover({ [fieldKey]: e.target.value })}
+                              className="w-6 h-5 rounded border-0 bg-transparent cursor-pointer p-0 shrink-0"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  {/* Font, Logo & Ornamen */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">Font Sampul</label>
+                      <select
+                        value={currentCover.font_family}
+                        onChange={(e) =>
+                          updateCover({ font_family: e.target.value as CoverFontChoice })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      >
+                        {COVER_FONT_OPTIONS.map((f) => (
+                          <option key={f.value} value={f.value}>
+                            {f.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">Susunan Logo Atas</label>
+                      <select
+                        value={currentCover.show_logos ? currentCover.logo_layout : 'hidden'}
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v === 'hidden') {
+                            updateCover({ show_logos: false });
+                          } else {
+                            updateCover({
+                              show_logos: true,
+                              logo_layout: v as 'dual_center' | 'left_only' | 'right_only',
+                            });
+                          }
+                        }}
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      >
+                        <option value="dual_center">2 Logo Sejajar (Kiri &amp; Kanan)</option>
+                        <option value="left_only">Logo Kiri Saja</option>
+                        <option value="right_only">Logo Kanan Saja</option>
+                        <option value="hidden">Sembunyikan Logo</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                    <div>
+                      <div className="flex justify-between text-[10.5px] font-semibold mb-0.5">
+                        <span>Ukuran Logo</span>
+                        <span className="font-mono-tabular">{currentCover.logo_size}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={36}
+                        max={160}
+                        step={2}
+                        value={currentCover.logo_size}
+                        onChange={(e) => updateCover({ logo_size: Number(e.target.value) })}
+                        className="w-full accent-purple-600 cursor-pointer"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[10.5px] font-semibold mb-0.5">
+                        <span>Jarak 2 Logo</span>
+                        <span className="font-mono-tabular">{currentCover.logo_gap}px</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={4}
+                        max={72}
+                        step={2}
+                        value={currentCover.logo_gap}
+                        onChange={(e) => updateCover({ logo_gap: Number(e.target.value) })}
+                        className="w-full accent-purple-600 cursor-pointer"
+                      />
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-[10.5px] font-semibold mb-0.5">
+                        <span>Margin Atas</span>
+                        <span className="font-mono-tabular">{currentCover.top_padding_mm}mm</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={6}
+                        max={45}
+                        step={1}
+                        value={currentCover.top_padding_mm}
+                        onChange={(e) => updateCover({ top_padding_mm: Number(e.target.value) })}
+                        className="w-full accent-purple-600 cursor-pointer"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Judul Utama & Subjudul */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-semibold mb-1">
+                        Judul Baris 1 (Atas)
+                      </label>
+                      <input
+                        type="text"
+                        value={currentCover.title_top}
+                        onChange={(e) => updateCover({ title_top: e.target.value })}
+                        placeholder="BUKU JURNAL"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">Ukuran (pt)</label>
+                      <input
+                        type="number"
+                        min={12}
+                        max={60}
+                        value={currentCover.title_top_size}
+                        onChange={(e) =>
+                          updateCover({ title_top_size: Number(e.target.value) || 36 })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono-tabular bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-semibold mb-1">
+                        Judul Baris 2 (Utama)
+                      </label>
+                      <input
+                        type="text"
+                        value={currentCover.title_main}
+                        onChange={(e) => updateCover({ title_main: e.target.value })}
+                        placeholder="GURU WALI"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">Ukuran (pt)</label>
+                      <input
+                        type="number"
+                        min={16}
+                        max={72}
+                        value={currentCover.title_main_size}
+                        onChange={(e) =>
+                          updateCover({ title_main_size: Number(e.target.value) || 48 })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono-tabular bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+
+                    <div className="sm:col-span-2">
+                      <label className="block text-[11px] font-semibold mb-1">Subjudul</label>
+                      <input
+                        type="text"
+                        value={currentCover.subtitle_line1}
+                        onChange={(e) => updateCover({ subtitle_line1: e.target.value })}
+                        placeholder="REFLEKSI DAN PENDAMPINGAN"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold mb-1">Ukuran (pt)</label>
+                      <input
+                        type="number"
+                        min={9}
+                        max={32}
+                        value={currentCover.subtitle_size}
+                        onChange={(e) =>
+                          updateCover({ subtitle_size: Number(e.target.value) || 16 })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono-tabular bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Baris Tahun Ajaran Sampul */}
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold">Tahun Ajaran di Sampul</span>
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => updateCover({ year_mode: 'auto' })}
+                          className={`px-2 py-0.5 rounded text-[10.5px] font-semibold cursor-pointer ${
+                            currentCover.year_mode === 'auto'
+                              ? 'bg-purple-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Ikuti Tahun Ajaran
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateCover({ year_mode: 'manual' })}
+                          className={`px-2 py-0.5 rounded text-[10.5px] font-semibold cursor-pointer ${
+                            currentCover.year_mode === 'manual'
+                              ? 'bg-purple-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Tulis Manual
+                        </button>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <div className="sm:col-span-2">
+                        {currentCover.year_mode === 'manual' ? (
+                          <input
+                            type="text"
+                            value={currentCover.year_text}
+                            onChange={(e) => updateCover({ year_text: e.target.value })}
+                            placeholder="Tahun Ajaran 2026–2027"
+                            className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                          />
+                        ) : (
+                          <div className="px-2.5 py-1.5 rounded-lg text-xs bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 text-purple-800 dark:text-purple-200 font-semibold">
+                            Tahun Ajaran {(draft.tahun_ajaran || '').replace(/\s*\/\s*/g, '–')}
+                          </div>
+                        )}
+                      </div>
+                      <input
+                        type="number"
+                        min={9}
+                        max={32}
+                        value={currentCover.year_size}
+                        onChange={(e) => updateCover({ year_size: Number(e.target.value) || 17 })}
+                        title="Ukuran huruf tahun ajaran (pt)"
+                        className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Pill Nama Guru Wali / Penyusun */}
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold">Label Nama (Pill Tengah)</span>
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        {[
+                          { id: 'auto_user', label: 'Otomatis Akun' },
+                          { id: 'manual', label: 'Manual' },
+                          { id: 'hidden', label: 'Sembunyi' },
+                        ].map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() =>
+                              updateCover({
+                                badge_mode: m.id as 'auto_user' | 'manual' | 'hidden',
+                              })
+                            }
+                            className={`px-2 py-0.5 rounded text-[10.5px] font-semibold cursor-pointer ${
+                              currentCover.badge_mode === m.id
+                                ? 'bg-purple-600 text-white'
+                                : 'text-slate-600 dark:text-slate-300'
+                            }`}
+                          >
+                            {m.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {currentCover.badge_mode !== 'hidden' && (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div className="sm:col-span-2 space-y-1.5">
+                            {currentCover.badge_mode === 'manual' ? (
+                              <input
+                                type="text"
+                                value={currentCover.badge_text}
+                                onChange={(e) => updateCover({ badge_text: e.target.value })}
+                                placeholder="Nama Guru Wali / Penyusun..."
+                                className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                              />
+                            ) : (
+                              <div className="px-2.5 py-1.5 rounded-lg text-xs bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200 font-semibold truncate">
+                                {isPerGuruMode && selectedGurus.length > 1
+                                  ? `Mengikuti ${selectedGurus.length} Guru Wali terpilih`
+                                  : primaryReportUser?.nama || draft.nama_guru_wali || '-'}
+                              </div>
+                            )}
+                            <input
+                              type="text"
+                              value={currentCover.badge_subtext}
+                              onChange={(e) => updateCover({ badge_subtext: e.target.value })}
+                              placeholder="Baris tambahan opsional di dalam pill (mis. NIP / Kelas)..."
+                              className="w-full px-2.5 py-1 rounded-lg text-[11px] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] font-semibold text-slate-500 mb-0.5">
+                              Ukuran (pt)
+                            </label>
+                            <input
+                              type="number"
+                              min={10}
+                              max={32}
+                              value={currentCover.badge_size}
+                              onChange={(e) =>
+                                updateCover({ badge_size: Number(e.target.value) || 17 })
+                              }
+                              className="w-full px-2.5 py-1.5 rounded-lg text-xs font-mono-tabular bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">
+                            Lebar Pill Nama
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="range"
+                              min={25}
+                              max={96}
+                              step={1}
+                              value={currentCover.badge_width ?? 76}
+                              onChange={(e) =>
+                                updateCover({ badge_width: Number(e.target.value) })
+                              }
+                              className="w-28 accent-purple-600 cursor-pointer"
+                            />
+                            <span className="text-[11px] font-mono-tabular w-9 text-right">
+                              {currentCover.badge_width ?? 76}%
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Toggles: Garis Pembatas, Ornamen Sudut, Info Murid */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <label className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={currentCover.show_divider}
+                        onChange={(e) => updateCover({ show_divider: e.target.checked })}
+                        className="rounded accent-purple-600"
+                      />
+                      <span>Garis Pembatas</span>
+                    </label>
+                    <label className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={currentCover.show_decorations}
+                        onChange={(e) => updateCover({ show_decorations: e.target.checked })}
+                        className="rounded accent-purple-600"
+                      />
+                      <span>Ornamen Sudut</span>
+                    </label>
+                    <label className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={currentCover.show_student_meta}
+                        onChange={(e) => updateCover({ show_student_meta: e.target.checked })}
+                        className="rounded accent-purple-600"
+                      />
+                      <span>Info Murid</span>
+                    </label>
+                  </div>
+
+                  {currentCover.show_divider && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <div>
+                        <div className="flex justify-between text-[10.5px] font-semibold mb-0.5">
+                          <span>Lebar Garis Pembatas</span>
+                          <span className="font-mono-tabular">{currentCover.divider_width}px</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={30}
+                          max={540}
+                          step={5}
+                          value={currentCover.divider_width}
+                          onChange={(e) => updateCover({ divider_width: Number(e.target.value) })}
+                          className="w-full accent-purple-600 cursor-pointer"
+                        />
+                      </div>
+                      <div>
+                        <div className="flex justify-between text-[10.5px] font-semibold mb-0.5">
+                          <span>Tebal Garis Pembatas</span>
+                          <span className="font-mono-tabular">
+                            {currentCover.divider_height ?? 5}px
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={2}
+                          max={14}
+                          step={1}
+                          value={currentCover.divider_height ?? 5}
+                          onChange={(e) => updateCover({ divider_height: Number(e.target.value) })}
+                          className="w-full accent-purple-600 cursor-pointer"
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Footer Lembaga & Alamat Bawah */}
+                  <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[11px] font-bold">Teks Instansi &amp; Alamat Bawah</span>
+                      <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
+                        <button
+                          type="button"
+                          onClick={() => updateCover({ footer_mode: 'from_kop' })}
+                          className={`px-2 py-0.5 rounded text-[10.5px] font-semibold cursor-pointer ${
+                            currentCover.footer_mode === 'from_kop'
+                              ? 'bg-purple-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Ikuti Kop Surat
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => updateCover({ footer_mode: 'manual' })}
+                          className={`px-2 py-0.5 rounded text-[10.5px] font-semibold cursor-pointer ${
+                            currentCover.footer_mode === 'manual'
+                              ? 'bg-purple-600 text-white'
+                              : 'text-slate-600 dark:text-slate-300'
+                          }`}
+                        >
+                          Atur Bebas
+                        </button>
+                      </div>
+                    </div>
+
+                    {currentCover.footer_mode === 'from_kop' ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] text-slate-600 dark:text-slate-300">
+                        <span>Mengambil otomatis 5 baris teratas dari Kop Surat.</span>
+                        <button
+                          type="button"
+                          onClick={copyKopToCoverFooter}
+                          className="px-2 py-0.5 rounded bg-purple-50 dark:bg-purple-950/50 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-300 font-semibold cursor-pointer"
+                        >
+                          Salin &amp; Edit Bebas
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <textarea
+                          rows={5}
+                          value={(currentCover.footer_lines || []).join('\n')}
+                          onChange={(e) =>
+                            updateCover({
+                              footer_lines: e.target.value.split('\n').slice(0, 10),
+                            })
+                          }
+                          placeholder={'PEMERINTAH PROVINSI...\nDINAS PENDIDIKAN\nNAMA SEKOLAH\nAlamat...\nKontak...'}
+                          className="w-full px-2.5 py-1.5 rounded-lg text-[11px] leading-relaxed bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                        />
+                        <p className="text-[10px] text-slate-500">
+                          Satu baris per enter. Baris 1–3 tampil tebal (instansi &amp; sekolah), baris berikutnya alamat/kontak.
+                        </p>
+                      </div>
+                    )}
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">
+                          Ukuran Teks Bawah
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="range"
+                            min={8}
+                            max={16}
+                            step={1}
+                            value={currentCover.footer_size}
+                            onChange={(e) => updateCover({ footer_size: Number(e.target.value) })}
+                            className="w-20 accent-purple-600 cursor-pointer"
+                          />
+                          <span className="text-[11px] font-mono-tabular w-8 text-right">
+                            {currentCover.footer_size}pt
+                          </span>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] font-semibold text-slate-600 dark:text-slate-300">
+                          Lebar Blok Bawah
+                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="range"
+                            min={30}
+                            max={96}
+                            step={1}
+                            value={currentCover.footer_width ?? 86}
+                            onChange={(e) => updateCover({ footer_width: Number(e.target.value) })}
+                            className="w-20 accent-purple-600 cursor-pointer"
+                          />
+                          <span className="text-[11px] font-mono-tabular w-8 text-right">
+                            {currentCover.footer_width ?? 86}%
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Panel Kontrol Posisi, Skala & Rotasi Bebas Semua Elemen */}
+                  <div className="p-2.5 rounded-xl bg-purple-50/70 dark:bg-purple-950/20 border border-purple-200 dark:border-purple-800/70 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <span className="text-[11px] font-bold text-purple-900 dark:text-purple-200 flex items-center gap-1.5">
+                          <Move className="w-3.5 h-3.5 text-purple-600" />
+                          <span>Posisi &amp; Ukuran Bebas Elemen (Geser X / Y)</span>
+                        </span>
+                        <p className="text-[10px] text-purple-700/80 dark:text-purple-300/80">
+                          Pilih elemen di bawah atau langsung seret pada pratinjau kertas sampul.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setCoverDragMode((v) => !v)}
+                        className={`px-2 py-1 rounded-lg text-[10.5px] font-bold cursor-pointer ${
+                          coverDragMode
+                            ? 'bg-purple-600 text-white'
+                            : 'bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-700 text-purple-700 dark:text-purple-300'
+                        }`}
+                      >
+                        Drag Kanvas: {coverDragMode ? 'ON' : 'OFF'}
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1">
+                      {COVER_ELEMENT_META.map((item) => {
+                        const activeKey = selectedCoverEl ?? 'logos';
+                        const isSel = activeKey === item.key;
+                        const t = getCoverElTransform(item.key);
+                        const isMoved =
+                          t.x !== 0 ||
+                          t.y !== 0 ||
+                          Math.abs((t.scale ?? 1) - 1) > 0.005 ||
+                          (t.rotate ?? 0) !== 0;
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() => setSelectedCoverEl(item.key)}
+                            className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10.5px] font-semibold border cursor-pointer transition-colors ${
+                              isSel
+                                ? 'bg-purple-600 text-white border-purple-600'
+                                : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700 hover:border-purple-400'
+                            }`}
+                          >
+                            <span>{item.label}</span>
+                            {isMoved && (
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full ${
+                                  isSel ? 'bg-amber-300' : 'bg-purple-500'
+                                }`}
+                              />
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(() => {
+                      const activeKey: CoverElementKey = selectedCoverEl ?? 'logos';
+                      const activeMeta =
+                        COVER_ELEMENT_META.find((m) => m.key === activeKey) ??
+                        COVER_ELEMENT_META[0];
+                      const activeT = getCoverElTransform(activeKey);
+                      return (
+                        <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-purple-200/80 dark:border-purple-800/60 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                              Mengatur: {activeMeta.label}
+                            </span>
+                            <div className="flex items-center gap-1.5">
+                              {activeKey !== 'ornament_left' &&
+                                activeKey !== 'ornament_right' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => updateCoverElTransform(activeKey, { x: 0 })}
+                                    className="px-2 py-0.5 rounded bg-purple-50 dark:bg-purple-950/50 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-[10px] font-semibold cursor-pointer"
+                                  >
+                                    Pusatkan X
+                                  </button>
+                                )}
+                              <button
+                                type="button"
+                                onClick={() => resetCoverElTransform(activeKey)}
+                                className="px-2 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 text-[10px] font-semibold cursor-pointer"
+                              >
+                                Reset Elemen
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <div className="flex items-center justify-between text-[10.5px] font-semibold mb-0.5">
+                                <span>Geser Horizontal (X)</span>
+                                <input
+                                  type="number"
+                                  min={-1400}
+                                  max={1400}
+                                  value={activeT.x}
+                                  onChange={(e) =>
+                                    updateCoverElTransform(activeKey, {
+                                      x: Number(e.target.value) || 0,
+                                    })
+                                  }
+                                  className="w-16 px-1.5 py-0.5 rounded text-right font-mono-tabular text-[10.5px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                                />
+                              </div>
+                              <input
+                                type="range"
+                                min={-1400}
+                                max={1400}
+                                step={2}
+                                value={Math.max(-1400, Math.min(1400, activeT.x))}
+                                onChange={(e) =>
+                                  updateCoverElTransform(activeKey, { x: Number(e.target.value) })
+                                }
+                                className="w-full accent-purple-600 cursor-pointer"
+                              />
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between text-[10.5px] font-semibold mb-0.5">
+                                <span>Geser Vertikal (Y)</span>
+                                <input
+                                  type="number"
+                                  min={-1400}
+                                  max={1400}
+                                  value={activeT.y}
+                                  onChange={(e) =>
+                                    updateCoverElTransform(activeKey, {
+                                      y: Number(e.target.value) || 0,
+                                    })
+                                  }
+                                  className="w-16 px-1.5 py-0.5 rounded text-right font-mono-tabular text-[10.5px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                                />
+                              </div>
+                              <input
+                                type="range"
+                                min={-1400}
+                                max={1400}
+                                step={2}
+                                value={Math.max(-1400, Math.min(1400, activeT.y))}
+                                onChange={(e) =>
+                                  updateCoverElTransform(activeKey, { y: Number(e.target.value) })
+                                }
+                                className="w-full accent-purple-600 cursor-pointer"
+                              />
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between text-[10.5px] font-semibold mb-0.5">
+                                <span>Skala Ukuran (%)</span>
+                                <input
+                                  type="number"
+                                  min={15}
+                                  max={400}
+                                  value={Math.round((activeT.scale ?? 1) * 100)}
+                                  onChange={(e) => {
+                                    const pct = Number(e.target.value);
+                                    if (Number.isFinite(pct) && pct > 0) {
+                                      updateCoverElTransform(activeKey, { scale: pct / 100 });
+                                    }
+                                  }}
+                                  className="w-16 px-1.5 py-0.5 rounded text-right font-mono-tabular text-[10.5px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                                />
+                              </div>
+                              <input
+                                type="range"
+                                min={15}
+                                max={400}
+                                step={1}
+                                value={Math.round((activeT.scale ?? 1) * 100)}
+                                onChange={(e) =>
+                                  updateCoverElTransform(activeKey, {
+                                    scale: Number(e.target.value) / 100,
+                                  })
+                                }
+                                className="w-full accent-purple-600 cursor-pointer"
+                              />
+                            </div>
+
+                            <div>
+                              <div className="flex items-center justify-between text-[10.5px] font-semibold mb-0.5">
+                                <span>Rotasi Sudut</span>
+                                <span className="font-mono-tabular">{activeT.rotate ?? 0}°</span>
+                              </div>
+                              <input
+                                type="range"
+                                min={-180}
+                                max={180}
+                                step={5}
+                                value={activeT.rotate ?? 0}
+                                onChange={(e) =>
+                                  updateCoverElTransform(activeKey, {
+                                    rotate: Number(e.target.value),
+                                  })
+                                }
+                                className="w-full accent-purple-600 cursor-pointer"
+                              />
+                            </div>
+                          </div>
+
+                          {hasCustomCoverPositions && (
+                            <div className="pt-1 flex justify-end">
+                              <button
+                                type="button"
+                                onClick={resetAllCoverPositions}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[10.5px] font-semibold cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                <span>Reset Semua Posisi Sampul</span>
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })()}
                   </div>
                 </div>
               )}
@@ -2953,18 +6224,48 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 <div className="p-3.5 space-y-3 border-t border-slate-200 dark:border-slate-800">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Pengaturan Potret dan Lanskap disimpan terpisah agar posisi TTD selalu presisi
+                      Pengaturan Potret dan Lanskap dapat diatur terpisah atau disamakan agar posisi TTD selalu presisi
                     </p>
-                    {sigEditMode === 'landscape' && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {sigEditMode === 'landscape' ? (
+                        <button
+                          type="button"
+                          onClick={copyPortraitSigToLandscape}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>Salin dari Potret</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={copyLandscapeSigToPortrait}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                        >
+                          <Copy className="w-3 h-3" />
+                          <span>Salin dari Lanskap</span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={copyPortraitSigToLandscape}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 cursor-pointer"
+                        onClick={handleSave}
+                        disabled={saving}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-60 ${
+                          hasUnsavedChanges
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                            : 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700'
+                        }`}
                       >
-                        <Copy className="w-3 h-3" />
-                        <span>Salin dari Potret</span>
+                        {saving ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : hasUnsavedChanges ? (
+                          <Save className="w-3 h-3" />
+                        ) : (
+                          <Check className="w-3 h-3" />
+                        )}
+                        <span>{saving ? 'Menyimpan...' : hasUnsavedChanges ? 'Simpan' : 'Tersimpan'}</span>
                       </button>
-                    )}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700">
@@ -3185,15 +6486,17 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                           Nama &amp; NIP/NIS otomatis mengikuti akun login, sedangkan susunan baris, jabatan &amp; format tetap mengikuti aturan manual di bawah:
                         </p>
                         <p>
-                          {currentUser
-                            ? `${currentUser.nama} · ${
-                                currentUser.role === 'Siswa'
-                                  ? 'NIS'
-                                  : currentUser.role === 'Orang Tua'
-                                    ? 'ID'
-                                    : 'NIP'
-                              }: ${currentUser.nip || '-'}`
-                            : `${draft.nama_guru_wali} · NIP: ${draft.nip_guru_wali || '-'}`}
+                          {isPerGuruMode && selectedGurus.length > 1
+                            ? `Otomatis menyesuaikan nama & NIP masing-masing dari ${selectedGurus.length} Guru Wali terpilih.`
+                            : primaryReportUser
+                              ? `${primaryReportUser.nama} · ${
+                                  primaryReportUser.role === 'Siswa'
+                                    ? 'NIS'
+                                    : primaryReportUser.role === 'Orang Tua'
+                                      ? 'ID'
+                                      : 'NIP'
+                                }: ${primaryReportUser.nip || '-'}`
+                              : `${draft.nama_guru_wali} · NIP: ${draft.nip_guru_wali || '-'}`}
                         </p>
                       </div>
                     ) : (
@@ -3201,6 +6504,722 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                         Mode manual penuh: seluruh baris kolom tanda tangan kanan (termasuk nama &amp; NIP) mengikuti teks manual di bawah.
                       </p>
                     )}
+                  </div>
+
+                  {/* Pengaturan Gambar Tanda Tangan & Stempel */}
+                  <div className="p-3 rounded-xl bg-blue-50/50 dark:bg-blue-950/20 border border-blue-200/80 dark:border-blue-900/60 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-900 dark:text-white">
+                          <PenTool className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                          <span>Gambar TTD &amp; Stempel (Kepala Sekolah &amp; Guru)</span>
+                        </span>
+                        <p className="text-[10.5px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          Klik &amp; seret langsung TTD atau Stempel di pratinjau F4 (SOP / Lampiran) untuk menggeser bebas, atau tarik 4 sudutnya untuk memperbesar / memperkecil.
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((p) => ({
+                            ...p,
+                            ttd_show_images: !(p.ttd_show_images !== false),
+                          }))
+                        }
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer shrink-0 ${
+                          draft.ttd_show_images !== false
+                            ? 'bg-emerald-600 text-white border-emerald-600'
+                            : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+                        }`}
+                      >
+                        {draft.ttd_show_images !== false ? (
+                          <Eye className="w-3.5 h-3.5" />
+                        ) : (
+                          <EyeOff className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {draft.ttd_show_images !== false
+                            ? 'Cetak Dengan TTD & Stempel'
+                            : 'Cetak Tanpa TTD & Stempel'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-lg bg-white/90 dark:bg-slate-900/90 border border-blue-200/70 dark:border-blue-800/60">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={syncSigTransformsBoth}
+                          onChange={(e) => {
+                            const next = e.target.checked;
+                            setSyncSigTransformsBoth(next);
+                            try {
+                              localStorage.setItem('wc_sync_sig_both', String(next));
+                            } catch {
+                              // Ignore storage errors
+                            }
+                          }}
+                          className="rounded accent-blue-600"
+                        />
+                        <span>Gunakan ukuran &amp; posisi sama untuk Potret &amp; Lanskap</span>
+                      </label>
+                      <button
+                        type="button"
+                        onClick={() => syncAllSigTransformsToBoth(sigEditMode)}
+                        className={`inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] font-semibold cursor-pointer ${
+                          syncSigTransformsBoth && hasSigTransformMismatch
+                            ? 'bg-amber-500 hover:bg-amber-600 text-white shadow-xs'
+                            : 'bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 hover:bg-blue-100'
+                        }`}
+                        title="Salin posisi dan ukuran TTD & Stempel saat ini agar sama di halaman Potret dan Lanskap"
+                      >
+                        <Copy className="w-3 h-3" />
+                        <span>
+                          {syncSigTransformsBoth && hasSigTransformMismatch
+                            ? 'Samakan Sekarang (Potret ≠ Lanskap)'
+                            : 'Samakan Potret & Lanskap'}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3">
+                      {/* Card 1: TTD Kepala Sekolah */}
+                      {(() => {
+                        const tKepsek = getSigImgTransform('kepsek', sigEditMode);
+                        return (
+                          <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                                  TTD Kepala Sekolah
+                                </span>
+                                <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={draft.ttd_show_kepsek !== false}
+                                    onChange={(e) =>
+                                      setDraft((p) => ({ ...p, ttd_show_kepsek: e.target.checked }))
+                                    }
+                                    className="rounded accent-blue-600"
+                                  />
+                                  <span>Munculkan</span>
+                                </label>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {draft.ttd_kepsek_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedSigRole({
+                                        role: 'kepsek',
+                                        orientation: sigEditMode,
+                                      })
+                                    }
+                                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[10.5px] font-semibold cursor-pointer hover:bg-slate-200"
+                                  >
+                                    Pilih di Kertas
+                                  </button>
+                                )}
+                                <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 text-[11px] font-semibold cursor-pointer hover:bg-blue-100">
+                                  <Upload className="w-3 h-3" />
+                                  <span>Upload PNG/JPG</span>
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const f = e.target.files?.[0];
+                                      if (!f) return;
+                                      setPrintError('');
+                                      try {
+                                        const compressed = await compressSignatureFile(f);
+                                        setDraft((p) => ({
+                                          ...p,
+                                          ttd_kepsek_url: compressed,
+                                          ttd_show_images: true,
+                                          ttd_show_kepsek: true,
+                                        }));
+                                        setSelectedSigRole({
+                                          role: 'kepsek',
+                                          orientation: sigEditMode,
+                                        });
+                                        setSavedNotice(
+                                          'Gambar TTD Kepala Sekolah ditambahkan. Klik "Simpan Format" untuk menyimpan ke database.'
+                                        );
+                                      } catch (err) {
+                                        setPrintError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Gagal memproses gambar TTD.'
+                                        );
+                                      }
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                                {draft.ttd_kepsek_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDraft((p) => ({ ...p, ttd_kepsek_url: '' }))}
+                                    className="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Hapus
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {draft.ttd_kepsek_url && (
+                              <div className="h-12 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-center p-1">
+                                <img
+                                  src={draft.ttd_kepsek_url}
+                                  alt="Preview TTD Kepala Sekolah"
+                                  className="max-h-full max-w-full object-contain mix-blend-multiply"
+                                />
+                              </div>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Geser X</span>
+                                  <span className="font-mono-tabular">{tKepsek.x}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={-650}
+                                  max={650}
+                                  value={tKepsek.x}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('kepsek', sigEditMode, {
+                                      x: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-blue-600 cursor-pointer"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Geser Y</span>
+                                  <span className="font-mono-tabular">{tKepsek.y}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={-600}
+                                  max={600}
+                                  value={tKepsek.y}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('kepsek', sigEditMode, {
+                                      y: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-blue-600 cursor-pointer"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Ukuran ({Math.round(tKepsek.scale * 100)}%)</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => resetSigImgTransform('kepsek', sigEditMode)}
+                                    className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                                  >
+                                    Reset
+                                  </button>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={20}
+                                  max={450}
+                                  value={Math.round(tKepsek.scale * 100)}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('kepsek', sigEditMode, {
+                                      scale: Number(e.target.value) / 100,
+                                    })
+                                  }
+                                  className="w-full accent-blue-600 cursor-pointer"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Card 2: Stempel Kepala Sekolah */}
+                      {(() => {
+                        const tStempel = getSigImgTransform('stempel', sigEditMode);
+                        return (
+                          <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-purple-200 dark:border-purple-800/80 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                                  <Stamp className="w-3.5 h-3.5 text-purple-600 dark:text-purple-400" />
+                                  <span>Stempel Kepala Sekolah</span>
+                                </span>
+                                <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={draft.ttd_show_stempel !== false}
+                                    onChange={(e) =>
+                                      setDraft((p) => ({
+                                        ...p,
+                                        ttd_show_stempel: e.target.checked,
+                                      }))
+                                    }
+                                    className="rounded accent-purple-600"
+                                  />
+                                  <span>Munculkan</span>
+                                </label>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {draft.stempel_kepsek_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedSigRole({
+                                        role: 'stempel',
+                                        orientation: sigEditMode,
+                                      })
+                                    }
+                                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[10.5px] font-semibold cursor-pointer hover:bg-slate-200"
+                                  >
+                                    Pilih di Kertas
+                                  </button>
+                                )}
+                                <label className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-purple-50 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-[11px] font-semibold cursor-pointer hover:bg-purple-100">
+                                  <Upload className="w-3 h-3" />
+                                  <span>Upload Stempel</span>
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const f = e.target.files?.[0];
+                                      if (!f) return;
+                                      setPrintError('');
+                                      try {
+                                        const compressed = await compressSignatureFile(f);
+                                        setDraft((p) => ({
+                                          ...p,
+                                          stempel_kepsek_url: compressed,
+                                          ttd_show_images: true,
+                                          ttd_show_stempel: true,
+                                        }));
+                                        setSelectedSigRole({
+                                          role: 'stempel',
+                                          orientation: sigEditMode,
+                                        });
+                                        setSavedNotice(
+                                          'Gambar Stempel Kepala Sekolah ditambahkan. Klik "Simpan Format" untuk menyimpan ke database.'
+                                        );
+                                      } catch (err) {
+                                        setPrintError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Gagal memproses gambar stempel.'
+                                        );
+                                      }
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                                {draft.stempel_kepsek_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setDraft((p) => ({ ...p, stempel_kepsek_url: '' }))
+                                    }
+                                    className="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Hapus
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {draft.stempel_kepsek_url && (
+                              <div className="h-14 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-center p-1">
+                                <img
+                                  src={draft.stempel_kepsek_url}
+                                  alt="Preview Stempel Kepala Sekolah"
+                                  className="max-h-full max-w-full object-contain mix-blend-multiply"
+                                />
+                              </div>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Geser X</span>
+                                  <span className="font-mono-tabular">{tStempel.x}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={-650}
+                                  max={650}
+                                  value={tStempel.x}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('stempel', sigEditMode, {
+                                      x: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-purple-600 cursor-pointer"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Geser Y</span>
+                                  <span className="font-mono-tabular">{tStempel.y}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={-600}
+                                  max={600}
+                                  value={tStempel.y}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('stempel', sigEditMode, {
+                                      y: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-purple-600 cursor-pointer"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Ukuran ({Math.round(tStempel.scale * 100)}%)</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => resetSigImgTransform('stempel', sigEditMode)}
+                                    className="text-purple-600 dark:text-purple-400 hover:underline cursor-pointer"
+                                  >
+                                    Reset
+                                  </button>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={20}
+                                  max={450}
+                                  value={Math.round(tStempel.scale * 100)}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('stempel', sigEditMode, {
+                                      scale: Number(e.target.value) / 100,
+                                    })
+                                  }
+                                  className="w-full accent-purple-600 cursor-pointer"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Card 3: TTD Guru Wali */}
+                      {(() => {
+                        const tGuru = getSigImgTransform('guru', sigEditMode);
+                        const targetGuruAccount =
+                          isPerGuruMode && selectedGurus.length > 0
+                            ? selectedGurus[0]
+                            : currentUser?.role === 'Guru Wali'
+                              ? currentUser
+                              : null;
+                        return (
+                          <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex items-center gap-2">
+                                <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                                  TTD Guru Wali
+                                </span>
+                                <label className="inline-flex items-center gap-1 text-[10.5px] font-semibold text-slate-600 dark:text-slate-300 cursor-pointer">
+                                  <input
+                                    type="checkbox"
+                                    checked={draft.ttd_show_guru !== false}
+                                    onChange={(e) =>
+                                      setDraft((p) => ({ ...p, ttd_show_guru: e.target.checked }))
+                                    }
+                                    className="rounded accent-blue-600"
+                                  />
+                                  <span>Munculkan</span>
+                                </label>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {(targetGuruAccount?.ttd_url || draft.ttd_guru_url) && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setSelectedSigRole({
+                                        role: 'guru',
+                                        orientation: sigEditMode,
+                                      })
+                                    }
+                                    className="px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[10.5px] font-semibold cursor-pointer hover:bg-slate-200"
+                                  >
+                                    Pilih di Kertas
+                                  </button>
+                                )}
+                                {targetGuruAccount && (
+                                  <label
+                                    className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] font-semibold cursor-pointer hover:bg-indigo-100 ${
+                                      savingGuruSig ? 'opacity-60 pointer-events-none' : ''
+                                    }`}
+                                    title={`Unggah TTD khusus milik akun ${targetGuruAccount.nama}`}
+                                  >
+                                    {savingGuruSig ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Upload className="w-3 h-3" />
+                                    )}
+                                    <span>
+                                      TTD {targetGuruAccount.nama.split(' ')[0]}
+                                    </span>
+                                    <input
+                                      type="file"
+                                      accept="image/*"
+                                      className="hidden"
+                                      onChange={async (e) => {
+                                        const f = e.target.files?.[0];
+                                        if (!f) return;
+                                        setSavingGuruSig(true);
+                                        setPrintError('');
+                                        try {
+                                          const compressed = await compressSignatureFile(f);
+                                          await setDoc(
+                                            doc(db, COLLECTIONS.users, targetGuruAccount.id),
+                                            sanitizeUserForFirestore({
+                                              ...targetGuruAccount,
+                                              ttd_url: compressed,
+                                            })
+                                          );
+                                          setDraft((p) => ({
+                                            ...p,
+                                            ttd_show_images: true,
+                                            ttd_show_guru: true,
+                                          }));
+                                          setSelectedSigRole({
+                                            role: 'guru',
+                                            orientation: sigEditMode,
+                                          });
+                                          setSavedNotice(
+                                            `Gambar TTD milik "${targetGuruAccount.nama}" berhasil disimpan ke akun.`
+                                          );
+                                        } catch (err) {
+                                          setPrintError(
+                                            err instanceof Error
+                                              ? err.message
+                                              : 'Gagal menyimpan gambar TTD guru.'
+                                          );
+                                        } finally {
+                                          setSavingGuruSig(false);
+                                        }
+                                        e.target.value = '';
+                                      }}
+                                    />
+                                  </label>
+                                )}
+                                {targetGuruAccount?.ttd_url && (
+                                  <button
+                                    type="button"
+                                    disabled={savingGuruSig}
+                                    onClick={async () => {
+                                      setSavingGuruSig(true);
+                                      setPrintError('');
+                                      try {
+                                        await setDoc(
+                                          doc(db, COLLECTIONS.users, targetGuruAccount.id),
+                                          sanitizeUserForFirestore({
+                                            ...targetGuruAccount,
+                                            ttd_url: '',
+                                          })
+                                        );
+                                        setSavedNotice(
+                                          `Gambar TTD khusus "${targetGuruAccount.nama}" dihapus.`
+                                        );
+                                      } catch (err) {
+                                        setPrintError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Gagal menghapus TTD guru.'
+                                        );
+                                      } finally {
+                                        setSavingGuruSig(false);
+                                      }
+                                    }}
+                                    className="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Hapus TTD {targetGuruAccount.nama.split(' ')[0]}
+                                  </button>
+                                )}
+                                <label
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-[11px] font-semibold cursor-pointer hover:bg-slate-200"
+                                  title="Gambar TTD cadangan/umum jika akun guru belum memiliki TTD pribadi"
+                                >
+                                  <Upload className="w-3 h-3" />
+                                  <span>{targetGuruAccount ? 'TTD Default' : 'Upload PNG/JPG'}</span>
+                                  <input
+                                    type="file"
+                                    accept="image/*"
+                                    className="hidden"
+                                    onChange={async (e) => {
+                                      const f = e.target.files?.[0];
+                                      if (!f) return;
+                                      setPrintError('');
+                                      try {
+                                        const compressed = await compressSignatureFile(f);
+                                        setDraft((p) => ({
+                                          ...p,
+                                          ttd_guru_url: compressed,
+                                          ttd_show_images: true,
+                                          ttd_show_guru: true,
+                                        }));
+                                        setSelectedSigRole({
+                                          role: 'guru',
+                                          orientation: sigEditMode,
+                                        });
+                                        setSavedNotice(
+                                          'Gambar TTD Guru (Default) ditambahkan. Klik "Simpan Format" untuk menyimpan ke database.'
+                                        );
+                                      } catch (err) {
+                                        setPrintError(
+                                          err instanceof Error
+                                            ? err.message
+                                            : 'Gagal memproses gambar TTD guru.'
+                                        );
+                                      }
+                                      e.target.value = '';
+                                    }}
+                                  />
+                                </label>
+                                {draft.ttd_guru_url && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setDraft((p) => ({ ...p, ttd_guru_url: '' }))}
+                                    className="px-2 py-1 rounded-lg bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-300 border border-rose-200 dark:border-rose-800 text-[11px] font-semibold cursor-pointer"
+                                  >
+                                    Hapus Default
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            {(targetGuruAccount?.ttd_url || draft.ttd_guru_url) && (
+                              <div className="h-12 rounded-lg bg-slate-50 border border-slate-200 flex items-center justify-center p-1 gap-2">
+                                <img
+                                  src={targetGuruAccount?.ttd_url || draft.ttd_guru_url}
+                                  alt="Preview TTD Guru"
+                                  className="max-h-full max-w-full object-contain mix-blend-multiply"
+                                />
+                                {targetGuruAccount?.ttd_url && (
+                                  <span className="text-[10px] font-semibold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                                    TTD Akun {targetGuruAccount.nama.split(' ')[0]}
+                                  </span>
+                                )}
+                              </div>
+                            )}
+
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Geser X</span>
+                                  <span className="font-mono-tabular">{tGuru.x}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={-650}
+                                  max={650}
+                                  value={tGuru.x}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('guru', sigEditMode, {
+                                      x: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-blue-600 cursor-pointer"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Geser Y</span>
+                                  <span className="font-mono-tabular">{tGuru.y}px</span>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={-600}
+                                  max={600}
+                                  value={tGuru.y}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('guru', sigEditMode, {
+                                      y: Number(e.target.value),
+                                    })
+                                  }
+                                  className="w-full accent-blue-600 cursor-pointer"
+                                />
+                              </div>
+                              <div>
+                                <div className="flex items-center justify-between text-[10px] font-semibold mb-0.5">
+                                  <span>Ukuran ({Math.round(tGuru.scale * 100)}%)</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => resetSigImgTransform('guru', sigEditMode)}
+                                    className="text-blue-600 dark:text-blue-400 hover:underline cursor-pointer"
+                                  >
+                                    Reset
+                                  </button>
+                                </div>
+                                <input
+                                  type="range"
+                                  min={20}
+                                  max={450}
+                                  value={Math.round(tGuru.scale * 100)}
+                                  onChange={(e) =>
+                                    updateSigImgTransform('guru', sigEditMode, {
+                                      scale: Number(e.target.value) / 100,
+                                    })
+                                  }
+                                  className="w-full accent-blue-600 cursor-pointer"
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-blue-200/70 dark:border-blue-800/60">
+                      <span
+                        className={`text-[10.5px] font-semibold ${
+                          hasUnsavedChanges
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : 'text-emerald-700 dark:text-emerald-300'
+                        }`}
+                      >
+                        {hasUnsavedChanges
+                          ? 'Perubahan posisi/ukuran belum disimpan. Klik simpan agar tetap sama untuk cetakan selanjutnya.'
+                          : 'Tersimpan — posisi & ukuran TTD/Stempel otomatis dipakai untuk cetakan berikutnya.'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleSave}
+                        disabled={saving}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold cursor-pointer disabled:opacity-60 transition-colors shrink-0 ${
+                          hasUnsavedChanges
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                            : 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700 hover:bg-emerald-50'
+                        }`}
+                      >
+                        {saving ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : hasUnsavedChanges ? (
+                          <Save className="w-3.5 h-3.5" />
+                        ) : (
+                          <Check className="w-3.5 h-3.5" />
+                        )}
+                        <span>
+                          {saving
+                            ? 'Menyimpan...'
+                            : hasUnsavedChanges
+                              ? 'Simpan Ukuran & Posisi TTD/Stempel'
+                              : 'Pengaturan TTD Tersimpan'}
+                        </span>
+                      </button>
+                    </div>
                   </div>
 
                   {renderSignatureEditor(
@@ -3228,6 +7247,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           <div
             className="print-zoom-wrapper flex flex-col items-center gap-6 mx-auto w-fit"
             style={{ zoom: previewZoom }}
+            onClick={() => {
+              if (Date.now() - justFinishedSigActionRef.current < 300) return;
+              if (selectedSigRole) setSelectedSigRole(null);
+            }}
           >
             {renderPages()}
           </div>

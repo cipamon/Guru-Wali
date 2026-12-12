@@ -240,7 +240,32 @@ function WaliConnectApp() {
       docRef(COLLECTIONS.settings, 'print_config'),
       (snap) => {
         if (snap.exists()) {
-          setPrintConfig({ ...DEFAULT_PRINT_CONFIG, ...(snap.data() as Partial<WcPrintConfig>) });
+          const data = snap.data() as Partial<WcPrintConfig>;
+          setPrintConfig({
+            ...DEFAULT_PRINT_CONFIG,
+            ...data,
+            orientations: {
+              ...DEFAULT_PRINT_CONFIG.orientations,
+              ...(data.orientations || {}),
+            },
+            ttd_landscape: {
+              ...DEFAULT_PRINT_CONFIG.ttd_landscape!,
+              ...(data.ttd_landscape || {}),
+              ttd_kepsek_transform:
+                data.ttd_landscape?.ttd_kepsek_transform ??
+                DEFAULT_PRINT_CONFIG.ttd_landscape!.ttd_kepsek_transform,
+              ttd_guru_transform:
+                data.ttd_landscape?.ttd_guru_transform ??
+                DEFAULT_PRINT_CONFIG.ttd_landscape!.ttd_guru_transform,
+              stempel_kepsek_transform:
+                data.ttd_landscape?.stempel_kepsek_transform ??
+                DEFAULT_PRINT_CONFIG.ttd_landscape!.stempel_kepsek_transform,
+            },
+            cover_config: {
+              ...DEFAULT_PRINT_CONFIG.cover_config!,
+              ...(data.cover_config || {}),
+            },
+          });
         }
       },
       (err) => handleFirestoreError(err, OperationType.GET, `${COLLECTIONS.settings}/print_config`)
@@ -737,6 +762,8 @@ function WaliConnectApp() {
               students={effectiveStudents}
               logs={effectiveLogs}
               currentUser={currentUser}
+              users={users}
+              onConfigSaved={(saved) => setPrintConfig(saved)}
             />
           )}
 
@@ -794,8 +821,15 @@ function WaliConnectApp() {
       </div>
     )}
     {profileModalOpen && (
-      <div className="no-print fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg shadow-xl overflow-hidden">
+      <div
+        className="no-print fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+        role="dialog"
+        aria-modal="true"
+      >
+        <div
+          className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-lg shadow-xl overflow-hidden"
+          onClick={(e) => e.stopPropagation()}
+        >
           <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200 dark:border-slate-800">
             <div>
               <h3 className="text-base font-bold text-slate-900 dark:text-white">

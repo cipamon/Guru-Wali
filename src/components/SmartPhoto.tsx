@@ -44,6 +44,7 @@ export const SmartPhoto: React.FC<SmartPhotoProps> = ({
     <img
       src={currentUrl}
       alt={alt}
+      draggable={false}
       referrerPolicy="no-referrer"
       className={className}
       onError={() => {
