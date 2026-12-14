@@ -18,11 +18,14 @@ import {
 } from 'lucide-react';
 import { doc, setDoc } from 'firebase/firestore';
 import {
+  buildStudentNisNisnAccount,
   COLLECTIONS,
   createEmptyStudent,
   DEFAULT_APP_CONFIG,
   DEFAULT_LOGO_URL,
   db,
+  findStudentByNisAndNisn,
+  findStudentSiswaAccount,
   handleFirestoreError,
   OperationType,
   sanitizeStudentForFirestore,
@@ -84,6 +87,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [showRegPass, setShowRegPass] = useState(false);
   const [regStudentId, setRegStudentId] = useState('');
   const [regBusy, setRegBusy] = useState(false);
+  const [loginBusy, setLoginBusy] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
@@ -112,38 +116,83 @@ export const LoginView: React.FC<LoginViewProps> = ({
       return;
     }
 
-    const found = users.find(
-      (u) =>
-        (u.nip.toLowerCase() === key || u.nama.toLowerCase() === key) &&
-        u.password === pwd
-    );
+    const found =
+      users.find((u) => u.nip.trim().toLowerCase() === key && u.password === pwd) ??
+      users.find((u) => u.nama.trim().toLowerCase() === key && u.password === pwd);
 
     if (found) {
       onLoginSuccess(found);
       return;
     }
 
-    // Special dedicated admin account fallback & auto-registration to Firestore
-    if (key === 'admin' && pwd === 'admin123') {
-      const adminUser = sanitizeUserForFirestore({
-        id: 'usr-admin-super',
-        nama: 'Administrator Sekolah',
-        nip: 'admin',
-        role: 'Admin',
-        password: 'admin123',
-        jabatan: 'Akun Khusus Admin Sistem',
-        created_at: new Date().toISOString(),
-      });
-      try {
-        await setDoc(doc(db, COLLECTIONS.users, adminUser.id), adminUser);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.users}/${adminUser.id}`);
+    // Student direct login & auto-activation with Username = NIS and Password = NISN
+    const matchedStudent = findStudentByNisAndNisn(students, identifier, password);
+    if (matchedStudent) {
+      const existingSiswa = findStudentSiswaAccount(matchedStudent, users);
+      if (
+        existingSiswa &&
+        existingSiswa.password !== '123' &&
+        existingSiswa.nip.trim().toLowerCase() === key
+      ) {
+        setErrorMsg(
+          'Kata sandi akun siswa ini telah diubah dari NISN standar. Gunakan kata sandi terbaru atau hubungi Admin untuk sinkronisasi.'
+        );
+        return;
       }
-      onLoginSuccess(adminUser);
-      return;
+
+      const conflictingNonSiswa = users.find(
+        (u) => u.role !== 'Siswa' && u.nip.trim().toLowerCase() === key
+      );
+      if (conflictingNonSiswa) {
+        setErrorMsg(
+          `NIS "${matchedStudent.nis}" bentrok dengan ID login akun lain. Hubungi Admin sekolah.`
+        );
+        return;
+      }
+
+      setLoginBusy(true);
+      try {
+        const studentAccount = buildStudentNisNisnAccount(
+          matchedStudent,
+          existingSiswa,
+          users
+        );
+        await setDoc(doc(db, COLLECTIONS.users, studentAccount.id), studentAccount);
+        onLoginSuccess(studentAccount);
+        return;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, COLLECTIONS.users);
+      } finally {
+        setLoginBusy(false);
+      }
     }
 
-    setErrorMsg('Akun tidak ditemukan atau kata sandi salah. Periksa kembali atau hubungi Admin.');
+    // Special dedicated admin account fallback & auto-registration to Firestore
+    if (key === 'admin' && pwd === 'admin123') {
+      setLoginBusy(true);
+      try {
+        const adminUser = sanitizeUserForFirestore({
+          id: 'usr-admin-super',
+          nama: 'Administrator Sekolah',
+          nip: 'admin',
+          role: 'Admin',
+          password: 'admin123',
+          jabatan: 'Akun Khusus Admin Sistem',
+          created_at: new Date().toISOString(),
+        });
+        await setDoc(doc(db, COLLECTIONS.users, adminUser.id), adminUser);
+        onLoginSuccess(adminUser);
+        return;
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `${COLLECTIONS.users}/usr-admin-super`);
+      } finally {
+        setLoginBusy(false);
+      }
+    }
+
+    setErrorMsg(
+      'Akun tidak ditemukan atau kata sandi salah. Siswa dapat masuk memakai NIS dan kata sandi NISN.'
+    );
   };
 
   const handleRegisterSubmit = async (e: React.FormEvent) => {
@@ -295,7 +344,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5">
             {isRegisterView
               ? 'Daftar Akun · Buat akun baru portal perwalian'
-              : 'Masuk · Gunakan NIP, NIS, atau Username terdaftar'}
+              : 'Masuk · Gunakan NIP/Username atau NIS & sandi NISN (Siswa)'}
           </p>
         </div>
 
@@ -324,7 +373,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   type="text"
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  placeholder="Masukkan NIP, NIS, atau Username"
+                  placeholder="Masukkan NIP, NIS (Siswa), atau Username"
                   className="w-full pl-10 pr-3.5 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
                 />
               </div>
@@ -333,19 +382,19 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                  Kata Sandi / PIN
+                  Kata Sandi / NISN (Siswa)
                 </label>
                 <button
                   type="button"
                   onClick={() => {
                     setErrorMsg('');
                     setInfoMsg(
-                      'Lupa kata sandi atau PIN? Silakan hubungi Admin Sekolah atau Guru Wali untuk reset akun.'
+                      'Untuk akun Siswa, gunakan NIS sebagai Username dan NISN sebagai Kata Sandi. Jika lupa sandi khusus, hubungi Admin atau Guru Wali.'
                     );
                   }}
                   className="text-[11px] font-medium text-[#4f67eb] dark:text-[#9cb0ff] hover:underline cursor-pointer"
                 >
-                  Lupa sandi?
+                  Info login &amp; sandi?
                 </button>
               </div>
               <div className="relative">
@@ -354,7 +403,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   type={showPass ? 'text' : 'password'}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  placeholder="Masukkan kata sandi"
+                  placeholder="Masukkan kata sandi atau NISN"
                   className="w-full pl-10 pr-11 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
                 />
                 <button
@@ -371,12 +420,14 @@ export const LoginView: React.FC<LoginViewProps> = ({
             <div className="pt-1">
               <button
                 type="submit"
+                disabled={loginBusy}
                 style={{
                   background: 'linear-gradient(90deg, #8e5ee8 0%, #4863eb 100%)',
                 }}
-                className="w-full py-3 px-4 rounded-xl text-white text-sm font-bold shadow-[0_10px_24px_rgba(79,99,235,0.34)] hover:opacity-95 active:scale-[0.99] transition-all cursor-pointer"
+                className="w-full py-3 px-4 rounded-xl text-white text-sm font-bold shadow-[0_10px_24px_rgba(79,99,235,0.34)] hover:opacity-95 disabled:opacity-60 active:scale-[0.99] transition-all cursor-pointer inline-flex items-center justify-center gap-2"
               >
-                Masuk
+                {loginBusy && <Loader2 className="w-4 h-4 animate-spin" />}
+                <span>Masuk</span>
               </button>
             </div>
           </form>

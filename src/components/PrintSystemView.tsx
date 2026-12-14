@@ -53,10 +53,12 @@ import {
   Stamp,
 } from 'lucide-react';
 import {
+  computeEndDateForMonths,
   formatShortIdDate,
   generateDummyReportBundle,
   getDefaultJulyStartDate,
   getTodayIsoDate,
+  type DummyDurationMonths,
   type DummySpanMode,
 } from '../lib/dummyReport';
 import { doc, setDoc } from 'firebase/firestore';
@@ -80,7 +82,9 @@ import {
   normalizeEvaluasiPeriode,
 } from '../lib/aspectPeriods';
 import {
+  buildLampiranAData,
   buildPrintTasks,
+  buildSopGuruWaliData,
   downloadPrintTemplateWord,
   exportPrintDocToPdf,
   exportPrintDocToWord,
@@ -93,6 +97,7 @@ import {
   resolveSignatureColumns,
   type MultiStudentOrderMode,
   type PrintExportGuruBundle,
+  type SopTextRun,
 } from '../lib/docExportImport';
 import type {
   CoverConfig,
@@ -866,11 +871,36 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   const effectiveStudents = dummyEnabled && dummyBundle ? dummyBundle.students : scopedRawStudents;
   const effectiveLogs = dummyEnabled && dummyBundle ? dummyBundle.logs : scopedRawLogs;
 
+  const visiblePeriodesMeta = useMemo(() => {
+    if (dummyEnabled && dummyBundle) {
+      return EVALUASI_PERIODES.filter((p) => dummyBundle.includedPeriodes.includes(p.value));
+    }
+    return EVALUASI_PERIODES;
+  }, [dummyEnabled, dummyBundle]);
+
+  useEffect(() => {
+    if (!dummyEnabled || !dummyBundle) return;
+    if (
+      lampiranBPeriode !== 'semua' &&
+      !dummyBundle.includedPeriodes.includes(lampiranBPeriode)
+    ) {
+      setLampiranBPeriode('semua');
+    }
+  }, [dummyEnabled, dummyBundle, lampiranBPeriode]);
+
+  const applyDummyDurationPreset = (months: DummyDurationMonths) => {
+    setDummySpanMode(`${months}_months` as DummySpanMode);
+    setDummyEndDate(computeEndDateForMonths(dummyStartDate, months));
+    setSavedNotice(
+      `Laporan dummy disesuaikan untuk kebutuhan ${months} bulan (hanya menampilkan periode s.d. ${months} bulan).`
+    );
+  };
+
   const enableDummyReport = () => {
     setDummyEnabled(true);
     setLampiranBPeriode('semua');
     setSavedNotice(
-      `Laporan dummy (Lampiran B–E) aktif mulai ${formatShortIdDate(dummyStartDate)} — mencakup 3, 6, 9, & 12 bulan. Klik "Hilangkan Data Dummy" kapan saja untuk menghapus.`
+      `Laporan dummy (Lampiran A–E) aktif mulai ${formatShortIdDate(dummyStartDate)}. Pilih kebutuhan 3, 6, 9, atau 12 bulan di panel atas.`
     );
   };
 
@@ -1254,8 +1284,18 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         selectedStudents: b.selectedStudents,
         activeStudent: b.selectedStudents[0] ?? b.students[0] ?? null,
         logs: b.logs,
+        dummyMeta:
+          dummyEnabled && b.dummyBundle
+            ? {
+                startDate: dummyStartDate,
+                effectiveEndDate: b.dummyBundle.effectiveEndDate,
+                activeMonths: b.dummyBundle.activeMonths,
+                periodRanges: b.dummyBundle.periodRanges,
+                sessionDates: b.dummyBundle.sessionDates,
+              }
+            : null,
       })),
-    [guruRenderBundles]
+    [guruRenderBundles, dummyEnabled, dummyStartDate]
   );
 
   const studentButtonLabel = useMemo(() => {
@@ -2949,110 +2989,265 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     );
   };
 
+  const renderSopRuns = (runs: SopTextRun[]) =>
+    runs.map((r, i) =>
+      r.bold ? (
+        <strong key={i} className="font-bold">
+          {r.text}
+        </strong>
+      ) : (
+        <span key={i}>{r.text}</span>
+      )
+    );
+
   const renderSopPage = (
     scopedStudent?: WcStudent | null,
     keySuffix = '',
     bundleCtx?: LocalGuruRenderCtx
   ) => {
-    const activeSheetStudents = bundleCtx ? bundleCtx.students : classStudentsForSheets;
     const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
-    const sopStudents = scopedStudent ? [scopedStudent] : activeSheetStudents;
+    const sop = buildSopGuruWaliData(draft.nama_sekolah, draft.tahun_ajaran);
+    const isLandscapeSop = getOrientation('sop') === 'landscape';
+
     return (
-    <div key={`sop${keySuffix}`} className="flex flex-col items-center">
-      {renderSheetControlStrip(
-        'sop',
-        scopedStudent ? `Naskah SOP — ${scopedStudent.nama_lengkap}` : 'Naskah SOP Guru Wali'
-      )}
-      <div className={getPageClass('sop', 'text-[10pt] leading-relaxed')} style={getPageStyle()}>
-      {renderKopSurat()}
-      <div className="text-center mb-4">
-        <h2 className="text-[13pt] font-bold uppercase">
-          STANDAR OPERASIONAL PROSEDUR (SOP) GURU WALI
-        </h2>
-        <p className="text-[10pt] italic">
-          Implementasi Tugas Pendampingan Murid Sesuai Permendikdasmen Nomor 11 Tahun 2025
-        </p>
-      </div>
+      <div key={`sop${keySuffix}`} className="flex flex-col items-center gap-6">
+        {renderSheetControlStrip(
+          'sop',
+          scopedStudent ? `Naskah SOP — ${scopedStudent.nama_lengkap}` : 'Naskah SOP Guru Wali'
+        )}
 
-      <div className="space-y-3">
-        <div>
-          <h3 className="font-bold text-[10.5pt]">1. Tugas Pokok &amp; Fungsi Guru Wali</h3>
-          <p>
-            Guru Wali melaksanakan pendampingan personal berkelanjutan kepada murid dampingan sejak masuk hingga lulus pada aspek akademik, karakter, sosial-emosional, kedisiplinan, serta pengembangan potensi dan perencanaan pasca-lulus.
-          </p>
-        </div>
+        {/* Halaman 1 SOP Guru Wali */}
+        <div
+          className={getPageClass(
+            'sop',
+            isLandscapeSop ? 'text-[8.8pt] leading-[1.32]' : 'text-[9.2pt] leading-[1.36]'
+          )}
+          style={getPageStyle()}
+        >
+          {renderKopSurat()}
 
-        <div>
-          <h3 className="font-bold text-[10.5pt]">2. Kolaborasi &amp; Ekuivalensi Beban Kerja</h3>
-          <p>
-            Guru Wali berkolaborasi aktif dengan Guru Bimbingan dan Konseling (BK), Wali Kelas, Guru Mata Pelajaran, serta Orang Tua/Wali Murid. Pelaksanaan tugas Guru Wali diekuivalensikan sebesar{' '}
-            <strong>2 Jam Pelajaran (2 JP) per minggu</strong> dalam pemenuhan beban kerja <strong>37,5 jam kerja efektif</strong> sesuai ketentuan regulasi.
-          </p>
-        </div>
+          <div className="text-center mb-3">
+            <h2 className="text-[11.5pt] font-bold uppercase leading-snug">
+              {sop.titleLines[0]}
+            </h2>
+            <p className="text-[11.5pt] font-bold uppercase leading-snug">{sop.titleLines[1]}</p>
+          </div>
 
-        <div>
-          <h3 className="font-bold text-[10.5pt] mb-1.5">3. Tabel 6 Prosedur Pelaksanaan Perwalian</h3>
-          <table className="w-full border-collapse border border-slate-800 text-[9.2pt]">
-            <thead>
-              <tr className="bg-slate-100">
-                <th className="border border-slate-800 px-2 py-1.5 w-8 text-center">No</th>
-                <th className="border border-slate-800 px-2 py-1.5 text-left">Tahapan Prosedur</th>
-                <th className="border border-slate-800 px-2 py-1.5 text-left">Aktivitas Utama &amp; Bukti Fisik</th>
-              </tr>
-            </thead>
+          <table className="mb-2.5 text-[9.2pt] leading-snug border-collapse">
             <tbody>
-              {[
-                ['1', 'Pemetaan Profil Awal', 'Pengisian identitas lengkap & rencana pasca-lulus (Lampiran A) serta formulir BK.'],
-                ['2', 'Penyusunan Jadwal Pendampingan', 'Penetapan jadwal tatap muka rutin minimal 9 sesi per semester (Lampiran D).'],
-                ['3', 'Sesi Pertemuan Perwalian', 'Pelaksanaan konseling ringan, motivasi belajar, & pencatatan jurnal (Lampiran C).'],
-                ['4', 'Evaluasi 5 Aspek Berkala', 'Penilaian akademik, karakter, sosial-emosional, disiplin, & minat (Lampiran B).'],
-                ['5', 'Koordinasi Orang Tua & BK', 'Komunikasi dua arah orang tua serta rujukan kasus khusus ke koordinator BK.'],
-                ['6', 'Pelaporan & Pengarsipan SOP', 'Verifikasi dan pengesahan Buku Jurnal Guru Wali oleh Kepala Sekolah.'],
-              ].map(([no, tahap, akt]) => (
-                <tr key={no}>
-                  <td className="border border-slate-800 px-2 py-1 text-center">{no}</td>
-                  <td className="border border-slate-800 px-2 py-1 font-semibold">{tahap}</td>
-                  <td className="border border-slate-800 px-2 py-1">{akt}</td>
+              {sop.metaRows.map(([label, val]) => (
+                <tr key={label}>
+                  <td className="font-bold pr-4 py-[1px] w-[42mm] align-top">{label}</td>
+                  <td className="pr-1.5 py-[1px] align-top">:</td>
+                  <td className="py-[1px] align-top">{val}</td>
                 </tr>
               ))}
             </tbody>
           </table>
+
+          <div className="space-y-2">
+            {/* I. Dasar Hukum */}
+            <div>
+              <h3 className="font-bold text-[9.5pt]">I. Dasar Hukum</h3>
+              <div className="pl-5">
+                <p>{sop.dasarHukumIntro}</p>
+                <ol className="list-decimal pl-5 mt-0.5 space-y-0.5">
+                  {sop.dasarHukumItems.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ol>
+              </div>
+            </div>
+
+            {/* II. Pengertian */}
+            <div>
+              <h3 className="font-bold text-[9.5pt]">II. Pengertian</h3>
+              <p className="pl-5">{sop.pengertianText}</p>
+            </div>
+
+            {/* III. Tujuan */}
+            <div>
+              <h3 className="font-bold text-[9.5pt]">III. Tujuan</h3>
+              <div className="pl-5">
+                <p>{sop.tujuanIntro}</p>
+                <ul className="list-disc pl-5 mt-0.5 space-y-0.5">
+                  {sop.tujuanItems.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
+            {/* IV. Ruang Lingkup Tugas */}
+            <div>
+              <h3 className="font-bold text-[9.5pt]">IV. Ruang Lingkup Tugas</h3>
+              <div className="pl-5">
+                <p className="mb-1">{sop.ruangLingkupIntro}</p>
+                <table className="w-full border-collapse border border-slate-900 text-[8.8pt] leading-snug mb-1.5">
+                  <thead>
+                    <tr className="bg-slate-200">
+                      <th className="border border-slate-900 px-2 py-1 text-left w-[48mm] font-bold">
+                        Kategori
+                      </th>
+                      <th className="border border-slate-900 px-2 py-1 text-left font-bold">
+                        Penjelasan Singkat
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sop.ruangLingkupTable.map(([kat, pen]) => (
+                      <tr key={kat}>
+                        <td className="border border-slate-900 px-2 py-1 font-bold align-top">
+                          {kat}
+                        </td>
+                        <td className="border border-slate-900 px-2 py-1 align-top">{pen}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+
+                <p className="font-bold text-[9.2pt] mb-0.5">Rincian Tupoksi Guru Wali:</p>
+
+                <div className="space-y-1">
+                  <div>
+                    <p className="font-bold">1. Tugas Pokok Guru Wali</p>
+                    <ul className="list-disc pl-6 space-y-0.5">
+                      {sop.tugasPokokItems.map((runs, idx) => (
+                        <li key={idx}>{renderSopRuns(runs)}</li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <div>
+                    <p className="font-bold">2. Fungsi Guru Wali</p>
+                    <ul className="list-disc pl-6 space-y-0.5">
+                      {sop.fungsiItems.map((runs, idx) => (
+                        <li key={idx}>{renderSopRuns(runs)}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
 
-        <div>
-          <h3 className="font-bold text-[10.5pt] mb-1.5">4. Ringkasan Otomatis Kondisi Murid Dampingan</h3>
-          <table className="w-full border-collapse border border-slate-800 text-[9pt]">
-            <thead>
-              <tr className="bg-slate-100">
-                <th className="border border-slate-800 px-2 py-1 w-8 text-center">No</th>
-                <th className="border border-slate-800 px-2 py-1 text-left">Nama Murid</th>
-                <th className="border border-slate-800 px-2 py-1 text-left">Kelas</th>
-                <th className="border border-slate-800 px-2 py-1 text-center">Hadir</th>
-                <th className="border border-slate-800 px-2 py-1 text-left">Target Pasca Lulus</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sopStudents.map((s, idx) => (
-                <tr key={s.id}>
-                  <td className="border border-slate-800 px-2 py-1 text-center">{idx + 1}</td>
-                  <td className="border border-slate-800 px-2 py-1 font-semibold">{s.nama_lengkap}</td>
-                  <td className="border border-slate-800 px-2 py-1">{s.kelas}</td>
-                  <td className="border border-slate-800 px-2 py-1 text-center">
-                    {calcAttendancePct(s.kehadiran)}%
-                  </td>
-                  <td className="border border-slate-800 px-2 py-1">
-                    {s.rencana_lulus || '-'} ({s.prodi_pilihan || '-'})
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+        {/* Halaman 2 SOP Guru Wali */}
+        <div
+          className={getPageClass(
+            'sop',
+            isLandscapeSop ? 'text-[8.8pt] leading-[1.32]' : 'text-[9.2pt] leading-[1.36]'
+          )}
+          style={getPageStyle()}
+        >
+          <div className="space-y-2.5">
+            <div className="pl-5 space-y-1.5">
+              <div>
+                <p className="font-bold">3. Kolaborasi</p>
+                <div className="pl-4">
+                  <p>{sop.kolaborasiIntro}</p>
+                  <ul className="list-disc pl-5 mt-0.5 space-y-0.5">
+                    {sop.kolaborasiItems.map((runs, idx) => (
+                      <li key={idx}>{renderSopRuns(runs)}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+
+              <div>
+                <p className="font-bold">4. Beban Kerja &amp; Ekuivalensi</p>
+                <ul className="list-disc pl-6 mt-0.5 space-y-0.5">
+                  {sop.bebanKerjaItems.map((runs, idx) => (
+                    <li key={idx}>{renderSopRuns(runs)}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+
+            {/* V. Prosedur Pelaksanaan */}
+            <div>
+              <h3 className="font-bold text-[9.5pt]">V. Prosedur Pelaksanaan</h3>
+              <div className="pl-5 space-y-1.5">
+                <div>
+                  <p className="font-bold">1. Penunjukan Guru Wali</p>
+                  <ul className="list-disc pl-6 mt-0.5 space-y-0.5">
+                    {sop.penunjukanItems.map((item) => (
+                      <li key={item}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+
+                <div>
+                  <p className="font-bold mb-1">2. Pelaksanaan Tugas</p>
+                  <table className="w-full border-collapse border border-slate-900 text-[8.8pt] leading-snug">
+                    <thead>
+                      <tr className="bg-slate-200">
+                        <th className="border border-slate-900 px-1.5 py-1 text-center w-9 font-bold">
+                          No
+                        </th>
+                        <th className="border border-slate-900 px-2 py-1 text-left w-[48mm] font-bold">
+                          Kegiatan
+                        </th>
+                        <th className="border border-slate-900 px-2 py-1 text-left font-bold">
+                          Penjelasan
+                        </th>
+                        <th className="border border-slate-900 px-2 py-1 text-center w-[34mm] font-bold">
+                          Waktu Pelaksanaan
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sop.prosedurTable.map(([no, keg, pen, waktu]) => (
+                        <tr key={no}>
+                          <td className="border border-slate-900 px-1.5 py-1 text-center align-middle">
+                            {no}
+                          </td>
+                          <td className="border border-slate-900 px-2 py-1 align-top">{keg}</td>
+                          <td className="border border-slate-900 px-2 py-1 align-top">{pen}</td>
+                          <td className="border border-slate-900 px-2 py-1 align-middle">{waktu}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            {/* VI. Evaluasi dan Pelaporan */}
+            <div>
+              <h3 className="font-bold text-[9.5pt]">VI. Evaluasi dan Pelaporan</h3>
+              <ul className="list-disc pl-8 mt-0.5 space-y-0.5">
+                <li>
+                  {sop.evaluasiIntro}
+                  <ul className="pl-4 mt-0.5 space-y-0.5 list-none">
+                    {sop.evaluasiSubItems.map((sub) => (
+                      <li key={sub}>➢ {sub}</li>
+                    ))}
+                  </ul>
+                </li>
+                <li>{sop.evaluasiOutro}</li>
+              </ul>
+            </div>
+
+            {/* VII. Penutup */}
+            <div>
+              <h3 className="font-bold text-[9.5pt]">VII. Penutup</h3>
+              <div className="pl-5 space-y-1">
+                <p>{sop.penutupPara1}</p>
+                <p>{sop.penutupPara2}</p>
+                <ul className="list-disc pl-5 space-y-0.5">
+                  {sop.penutupBullets.map((runs, idx) => (
+                    <li key={idx}>{renderSopRuns(runs)}</li>
+                  ))}
+                </ul>
+                <p>{renderSopRuns(sop.penutupClosing)}</p>
+              </div>
+            </div>
+          </div>
+
+          {renderSignatureBlock(getOrientation('sop'), activeReportUser)}
         </div>
       </div>
-
-      {renderSignatureBlock(getOrientation('sop'), activeReportUser)}
-    </div>
-    </div>
     );
   };
 
@@ -3065,7 +3260,9 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     const activeSelectedCount = bundleCtx
       ? bundleCtx.selectedStudents.length
       : selectedStudents.length;
+    const dataA = buildLampiranAData(st, draft.nama_sekolah);
     const choices: ('Kuliah' | 'Bekerja' | 'Gap-year')[] = ['Kuliah', 'Bekerja', 'Gap-year'];
+
     return (
       <div key={`a-${st.id}${keySuffix}`} className="flex flex-col items-center">
         {renderSheetControlStrip(
@@ -3074,95 +3271,120 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             ? `Lampiran A — ${st.nama_lengkap}`
             : 'Lampiran A — Identitas Murid'
         )}
-        <div className={getPageClass('lampiran_a', 'text-[9.8pt] leading-snug')} style={getPageStyle()}>
-        {renderKopSurat()}
-        <div className="text-center mb-3">
-          <h2 className="text-[12pt] font-bold uppercase">
-            LAMPIRAN A — IDENTITAS MURID DAMPINGAN
-          </h2>
-          <p className="text-[9.5pt]">Tahun Ajaran {draft.tahun_ajaran}</p>
-        </div>
+        <div
+          className={getPageClass('lampiran_a', 'text-[9pt] leading-snug')}
+          style={getPageStyle()}
+        >
+          {renderKopSurat()}
 
-        <div className="flex items-start gap-4 mb-3">
-          <table className="flex-1 border-collapse text-[9.5pt]">
+          <div className="mb-2">
+            <p className="text-[8.5pt] italic font-medium">LAMPIRAN A</p>
+            <h2 className="text-[11.5pt] font-bold uppercase text-center mt-0.5">
+              IDENTITAS MURID DAMPINGAN
+            </h2>
+          </div>
+
+          <table className="w-full border-collapse border border-slate-900 text-[9pt] leading-snug">
             <tbody>
-              {[
-                ['Nama Lengkap', st.nama_lengkap],
-                ['Nama Panggilan', st.nama_panggilan],
-                ['Jenis Kelamin', st.jenis_kelamin === 'L' ? 'Laki-Laki' : 'Perempuan'],
-                ['Kelas / NIS / NISN', `${st.kelas} / ${st.nis} / ${st.nisn || '-'}`],
-                ['Tempat, Tanggal Lahir', st.ttl],
-                ['Agama / Hobi', `${st.agama} / ${st.hobi}`],
-                ['No. WhatsApp / Email', `${st.whatsapp} / ${st.email}`],
-                ['Alamat Domisili', st.alamat],
-                ['Nama & Pekerjaan Ayah', `${st.nama_ayah} (${st.pekerjaan_ayah})`],
-                ['Nama & Pekerjaan Ibu', `${st.nama_ibu} (${st.pekerjaan_ibu})`],
-                ['Alamat & Kontak Ortu', `${st.alamat_ortu} · ${st.kontak_ortu}`],
-              ].map(([k, v]) => (
-                <tr key={k}>
-                  <td className="py-1 pr-2 font-semibold w-44 align-top">{k}</td>
-                  <td className="py-1 pr-1 w-3 align-top">:</td>
-                  <td className="py-1 align-top">{v || '-'}</td>
+              {dataA.identityRows.map(([label, val], idx) => (
+                <tr key={label}>
+                  <td className="border border-slate-900 px-2 py-[3px] w-[44mm] align-top">
+                    {label}
+                  </td>
+                  <td className="border border-slate-900 px-1 py-[3px] w-4 text-center align-top">
+                    :
+                  </td>
+                  {idx < 8 ? (
+                    <td className="border border-slate-900 px-2 py-[3px] align-top">{val}</td>
+                  ) : (
+                    <td colSpan={2} className="border border-slate-900 px-2 py-[3px] align-top">
+                      {val}
+                    </td>
+                  )}
+                  {idx === 0 && (
+                    <td
+                      rowSpan={8}
+                      className="border border-slate-900 w-[34mm] align-middle text-center p-1"
+                    >
+                      <SmartPhoto
+                        src={st.foto_url}
+                        alt={`Foto ${st.nama_lengkap}`}
+                        className="w-[30mm] h-[40mm] mx-auto object-cover"
+                        fallback={
+                          <span className="text-[9pt] font-bold text-slate-900">
+                            Foto 4 × 6
+                          </span>
+                        }
+                      />
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
           </table>
 
-          {/* 4x6 Photo Frame */}
-          <div className="w-[34mm] h-[46mm] border border-slate-900 shrink-0 flex items-center justify-center overflow-hidden bg-slate-50">
-            <SmartPhoto
-              src={st.foto_url}
-              alt={`Pas Foto ${st.nama_lengkap}`}
-              fallback={
-                <span className="text-[8pt] text-center text-slate-500">Pas Foto<br />4 × 6 cm</span>
-              }
-            />
-          </div>
-        </div>
-
-        <div className="border border-slate-800 p-3 space-y-2 text-[9.5pt]">
-          <div>
-            <span className="font-bold">Deskripsi Diri &amp; Minat:</span>
-            <p className="mt-0.5">{st.deskripsi_diri || '-'}</p>
-          </div>
-
-          <div className="flex items-center gap-3 pt-1">
-            <span className="font-bold">Pilihan Rencana Pasca Lulus:</span>
-            <div className="flex items-center gap-4">
-              {choices.map((c) => {
-                const selected = st.rencana_lulus === c;
-                return (
-                  <span
-                    key={c}
-                    className={`px-2.5 py-0.5 ${
-                      selected
-                        ? 'border-2 border-slate-900 rounded-full font-bold'
-                        : 'text-slate-600'
-                    }`}
-                  >
-                    {c}
-                  </span>
-                );
-              })}
+          <div className="mt-2.5">
+            <p className="text-[9pt] mb-1">{dataA.deskripsiPrompt}</p>
+            <div className="border border-slate-900 px-2.5 py-1.5 min-h-[15mm] text-[9pt] whitespace-pre-line">
+              {dataA.deskripsiDiri || '\u00A0'}
             </div>
           </div>
 
-          <div>
-            <span className="font-bold">Program Studi / Bidang Tujuan:</span>{' '}
-            <span>{st.prodi_pilihan || '-'}</span>
+          <div className="mt-2">
+            <p className="text-[9pt] mb-1">{dataA.langkahPrompt}</p>
+            <table className="w-full border-collapse border border-slate-900 text-[9pt] leading-snug">
+              <tbody>
+                <tr>
+                  <td className="border border-slate-900 px-2.5 py-1.5 align-top whitespace-pre-line">
+                    <div className="min-h-[14mm]">{dataA.langkahPencapaian || '\u00A0'}</div>
+                  </td>
+                </tr>
+                <tr>
+                  <td className="border border-slate-900 px-2.5 py-[4px] align-middle">
+                    <span>
+                      {choices.map((c, idx) => {
+                        const selected = dataA.rencanaLulus === c;
+                        return (
+                          <span key={c}>
+                            {idx > 0 && '/'}
+                            <span
+                              className={
+                                selected
+                                  ? 'inline-block border border-slate-900 rounded-full px-1.5 py-[0.5px] font-bold'
+                                  : ''
+                              }
+                            >
+                              {c}
+                            </span>
+                          </span>
+                        );
+                      })}{' '}
+                      (lingkari yang sesuai)
+                    </span>
+                  </td>
+                </tr>
+                <tr>
+                  <td className="border border-slate-900 px-2.5 py-[4px] align-middle">
+                    Jika kuliah, program studi yang akan dipilih:{' '}
+                    {dataA.prodiPilihan && (
+                      <span className="font-semibold">{dataA.prodiPilihan}</span>
+                    )}
+                  </td>
+                </tr>
+                <tr>
+                  <td className="border border-slate-900 px-2.5 py-1.5 align-top">
+                    <div>Catatan Khusus Siswa:</div>
+                    <div className="mt-0.5 whitespace-pre-line min-h-[12mm]">
+                      {dataA.catatanKhusus || '\u00A0'}
+                    </div>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
           </div>
-          <div>
-            <span className="font-bold">Langkah Pencapaian:</span>
-            <p className="whitespace-pre-line mt-0.5">{st.langkah_pencapaian || '-'}</p>
-          </div>
-          <div>
-            <span className="font-bold">Catatan Khusus Siswa:</span>
-            <p className="mt-0.5">{st.catatan_khusus || '-'}</p>
-          </div>
-        </div>
 
-        {renderSignatureBlock(getOrientation('lampiran_a'), activeReportUser)}
-      </div>
+          {renderSignatureBlock(getOrientation('lampiran_a'), activeReportUser)}
+        </div>
       </div>
     );
   };
@@ -3177,9 +3399,16 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     const activeSelectedCount = bundleCtx
       ? bundleCtx.selectedStudents.length
       : selectedStudents.length;
+    const activePeriodes = activeDummyBundle
+      ? EVALUASI_PERIODES.filter((p) => activeDummyBundle.includedPeriodes.includes(p.value))
+      : EVALUASI_PERIODES;
     const isAllPeriods = lampiranBPeriode === 'semua';
+    const effectiveSinglePeriode: EvaluasiPeriode =
+      !isAllPeriods && activePeriodes.some((p) => p.value === lampiranBPeriode)
+        ? lampiranBPeriode
+        : (activePeriodes[activePeriodes.length - 1]?.value ?? '6 Bulan');
     const singleSnap = !isAllPeriods
-      ? getSnapshotForPeriode(st.perkembangan, lampiranBPeriode)
+      ? getSnapshotForPeriode(st.perkembangan, effectiveSinglePeriode)
       : null;
 
     const aspectRows: {
@@ -3193,6 +3422,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
       { no: '4', label: 'Kedisiplinan', key: 'kedisiplinan' },
       { no: '5', label: 'Potensi & Minat', key: 'potensi_minat' },
     ];
+
+    const rekapSummaryLabel = activePeriodes
+      .map((p) => (p.value === '1 Tahun' ? '1 Tahun (12 Bulan)' : p.label))
+      .join(', ');
 
     return (
       <div key={`b-${st.id}${keySuffix}`} className="flex flex-col items-center">
@@ -3211,7 +3444,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             <p className="text-[9.5pt]">
               Nama: <strong>{st.nama_lengkap}</strong> · Kelas: <strong>{st.kelas}</strong> · Periode:{' '}
               <strong>
-                {isAllPeriods ? 'Rekap 3 Bulan, 6 Bulan, 9 Bulan & 1 Tahun (12 Bulan)' : lampiranBPeriode}
+                {isAllPeriods ? rekapSummaryLabel : effectiveSinglePeriode}
               </strong>
               {dummyEnabled && (
                 <> · Mulai: <strong>{formatShortIdDate(dummyStartDate)}</strong></>
@@ -3219,16 +3452,16 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             </p>
             {!isAllPeriods && (
               <div className="mt-1.5 flex items-center justify-center gap-2 text-[8.5pt]">
-                {EVALUASI_PERIODES.map((p) => (
+                {activePeriodes.map((p) => (
                   <span
                     key={p.value}
                     className={`px-2 py-0.5 ${
-                      lampiranBPeriode === p.value
+                      effectiveSinglePeriode === p.value
                         ? 'border border-slate-900 font-bold'
                         : 'text-slate-500'
                     }`}
                   >
-                    {lampiranBPeriode === p.value ? `✓ ${p.label}` : p.label}
+                    {effectiveSinglePeriode === p.value ? `✓ ${p.label}` : p.label}
                   </span>
                 ))}
               </div>
@@ -3241,7 +3474,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 <tr className="bg-slate-100">
                   <th className="border border-slate-800 px-2 py-1.5 w-7 text-center">No</th>
                   <th className="border border-slate-800 px-2 py-1.5 w-32 text-left">Aspek</th>
-                  {EVALUASI_PERIODES.map((p) => (
+                  {activePeriodes.map((p) => (
                     <th key={p.value} className="border border-slate-800 px-2 py-1.5 text-left">
                       <div>{p.value === '1 Tahun' ? '1 Tahun (12 Bln)' : p.label}</div>
                       {activeDummyBundle?.periodRanges[p.value] && (
@@ -3262,7 +3495,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     <td className="border border-slate-800 px-2 py-2 font-bold align-top">
                       {row.label}
                     </td>
-                    {EVALUASI_PERIODES.map((p) => {
+                    {activePeriodes.map((p) => {
                       const snap = getSnapshotForPeriode(st.perkembangan, p.value);
                       return (
                         <td
@@ -3286,7 +3519,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     Aspek Perkembangan
                   </th>
                   <th className="border border-slate-800 px-3 py-2 text-left">
-                    Catatan Capaian &amp; Pembinaan Guru Wali ({lampiranBPeriode})
+                    Catatan Capaian &amp; Pembinaan Guru Wali ({effectiveSinglePeriode})
                   </th>
                 </tr>
               </thead>
@@ -3320,6 +3553,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     bundleCtx?: LocalGuruRenderCtx
   ) => {
     const activeReportUser = bundleCtx ? bundleCtx.reportUser : primaryReportUser;
+    const activeDummyBundle = bundleCtx ? bundleCtx.dummyBundle : dummyBundle;
+    const activeSheetStudents = bundleCtx ? bundleCtx.students : classStudentsForSheets;
     const activeSheetLogs = bundleCtx ? bundleCtx.logs : classLogsForSheets;
     const logsToShow = scopedStudent
       ? activeSheetLogs.filter((l) => l.student_id === scopedStudent.id)
@@ -3341,12 +3576,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         <p className="text-[9.5pt]">
           Tahun Ajaran {draft.tahun_ajaran}
           {scopedStudent ? ` · Murid: ${scopedStudent.nama_lengkap} (${scopedStudent.kelas})` : ''}
-          {dummyEnabled
-            ? ` · Periode ${formatShortIdDate(dummyStartDate)} s.d. ${
-                dummySpanMode === 'full_12_months'
-                  ? '12 Bulan Penuh'
-                  : formatShortIdDate(dummyEndDate)
-              }`
+          {dummyEnabled && activeDummyBundle
+            ? ` · Kebutuhan ${activeDummyBundle.activeMonths} Bulan (${formatShortIdDate(
+                dummyStartDate
+              )} s.d. ${formatShortIdDate(activeDummyBundle.effectiveEndDate)})`
             : ''}
         </p>
       </div>
@@ -3363,7 +3596,12 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           </tr>
         </thead>
         <tbody>
-          {logsToShow.map((l, idx) => (
+          {logsToShow.map((l, idx) => {
+            const isDocPhoto =
+              Boolean(l.foto_url) &&
+              !/pas_foto_siswa/i.test(l.foto_url || '') &&
+              !activeSheetStudents.some((s) => (s.foto_url || '').trim() === (l.foto_url || '').trim());
+            return (
             <tr key={l.id}>
               <td className="border border-slate-800 px-2 py-1.5 text-center align-top">{idx + 1}</td>
               <td className="border border-slate-800 px-2 py-1.5 align-top">
@@ -3384,7 +3622,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 {l.tindak_lanjut || '-'}
               </td>
               <td className="border border-slate-800 px-1.5 py-1.5 text-center align-top">
-                {l.foto_url ? (
+                {isDocPhoto ? (
                   <SmartPhoto
                     src={l.foto_url}
                     alt="Doc"
@@ -3396,7 +3634,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 )}
               </td>
             </tr>
-          ))}
+            );
+          })}
           {logsToShow.length === 0 && (
             <tr>
               <td colSpan={6} className="border border-slate-800 px-3 py-4 text-center text-slate-500">
@@ -3422,6 +3661,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     const activeSheetStudents = bundleCtx ? bundleCtx.students : classStudentsForSheets;
     const activeDummyBundle = bundleCtx ? bundleCtx.dummyBundle : dummyBundle;
     const attStudents = scopedStudent ? [scopedStudent] : activeSheetStudents;
+    const activeSessionCount = activeDummyBundle ? activeDummyBundle.sessionDates.length : 9;
     return (
     <div key={`d${keySuffix}`} className="flex flex-col items-center">
       {renderSheetControlStrip(
@@ -3434,12 +3674,16 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
       {renderKopSurat()}
       <div className="text-center mb-4">
         <h2 className="text-[12pt] font-bold uppercase">
-          LAMPIRAN D — DAFTAR HADIR PERTEMUAN PERWALIAN (SESI 1–9)
+          LAMPIRAN D — DAFTAR HADIR PERTEMUAN PERWALIAN (SESI 1–{activeSessionCount})
         </h2>
         <p className="text-[9.5pt]">
           Tahun Ajaran {draft.tahun_ajaran}
           {scopedStudent ? ` · Murid: ${scopedStudent.nama_lengkap} (${scopedStudent.kelas})` : ''}
-          {dummyEnabled ? ` · Mulai ${formatShortIdDate(dummyStartDate)}` : ''}
+          {dummyEnabled && activeDummyBundle
+            ? ` · Kebutuhan ${activeDummyBundle.activeMonths} Bulan (${formatShortIdDate(
+                dummyStartDate
+              )} s.d. ${formatShortIdDate(activeDummyBundle.effectiveEndDate)})`
+            : ''}
         </p>
       </div>
 
@@ -3449,7 +3693,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             <th className="border border-slate-800 px-2 py-2 w-8 text-center">No</th>
             <th className="border border-slate-800 px-2 py-2 text-left">Nama Murid</th>
             <th className="border border-slate-800 px-2 py-2 w-20 text-left">Kelas</th>
-            {Array.from({ length: 9 }, (_, i) => (
+            {Array.from({ length: activeSessionCount }, (_, i) => (
               <th key={i} className="border border-slate-800 px-1.5 py-2 w-7 text-center">
                 {i + 1}
               </th>
@@ -3458,28 +3702,37 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           </tr>
         </thead>
         <tbody>
-          {attStudents.map((st, idx) => (
-            <tr key={st.id}>
-              <td className="border border-slate-800 px-2 py-1.5 text-center">{idx + 1}</td>
-              <td className="border border-slate-800 px-2 py-1.5 font-semibold">{st.nama_lengkap}</td>
-              <td className="border border-slate-800 px-2 py-1.5">{st.kelas}</td>
-              {Array.from({ length: 9 }, (_, i) => (
-                <td key={i} className="border border-slate-800 px-1.5 py-1.5 text-center font-bold">
-                  {st.kehadiran?.[i] ? '✓' : '—'}
+          {attStudents.map((st, idx) => {
+            const sliced = Array.from({ length: activeSessionCount }, (_, i) =>
+              Boolean(st.kehadiran?.[i])
+            );
+            return (
+              <tr key={st.id}>
+                <td className="border border-slate-800 px-2 py-1.5 text-center">{idx + 1}</td>
+                <td className="border border-slate-800 px-2 py-1.5 font-semibold">{st.nama_lengkap}</td>
+                <td className="border border-slate-800 px-2 py-1.5">{st.kelas}</td>
+                {sliced.map((hadir, i) => (
+                  <td key={i} className="border border-slate-800 px-1.5 py-1.5 text-center font-bold">
+                    {hadir ? '✓' : '—'}
+                  </td>
+                ))}
+                <td className="border border-slate-800 px-2 py-1.5 text-center font-bold">
+                  {calcAttendancePct(sliced)}%
                 </td>
-              ))}
-              <td className="border border-slate-800 px-2 py-1.5 text-center font-bold">
-                {calcAttendancePct(st.kehadiran)}%
-              </td>
-            </tr>
-          ))}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
 
       {activeDummyBundle && (
         <div className="mt-3 p-2 border border-slate-400 bg-slate-50 text-[8pt] leading-snug">
-          <span className="font-bold">Jadwal Sesi Pertemuan (Sesi 1–9): </span>
-          {activeDummyBundle.sessionDates.map((d, i) => `(${i + 1}) ${formatShortIdDate(d)}`).join(' · ')}
+          <span className="font-bold">
+            Jadwal Sesi Pertemuan (Sesi 1–{activeSessionCount}):{' '}
+          </span>
+          {activeDummyBundle.sessionDates
+            .map((d, i) => `(${i + 1}) ${formatShortIdDate(d)}`)
+            .join(' · ')}
         </div>
       )}
 
@@ -3499,13 +3752,17 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     const activeSelectedCount = bundleCtx
       ? bundleCtx.selectedStudents.length
       : selectedStudents.length;
+    const isActivityPhoto = (url?: string) =>
+      Boolean(url) &&
+      url !== st.foto_url &&
+      !/pas_foto_siswa/i.test(url || '');
     const studentOwnPhotos = activeLogs.filter(
-      (l) => l.foto_url && l.student_id === st.id
+      (l) => isActivityPhoto(l.foto_url) && l.student_id === st.id
     );
     const docPhotos =
       studentOwnPhotos.length > 0
         ? studentOwnPhotos
-        : activeLogs.filter((l) => l.foto_url);
+        : activeLogs.filter((l) => isActivityPhoto(l.foto_url));
     return (
       <div key={`e-${st.id}${keySuffix}`} className="flex flex-col items-center">
         {renderSheetControlStrip(
@@ -4213,12 +4470,14 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   }
                   className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                 >
-                  {EVALUASI_PERIODES.map((p) => (
+                  {visiblePeriodesMeta.map((p) => (
                     <option key={p.value} value={p.value}>
                       Lampiran B: {p.label}
                     </option>
                   ))}
-                  <option value="semua">Lampiran B: Rekap 4 Periode (3, 6, 9 Bln &amp; 1 Thn)</option>
+                  <option value="semua">
+                    Lampiran B: Rekap Aktif ({visiblePeriodesMeta.map((p) => p.shortLabel).join(', ')})
+                  </option>
                 </select>
               </div>
             )}
@@ -4492,8 +4751,45 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-900 dark:text-amber-200">
                 <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                <span>Data Dummy Lampiran B–E (3, 6, 9, 12 Bulan)</span>
+                <span>
+                  Dummy Aktif: {dummyBundle?.activeMonths ?? 6} Bulan (Sesi 1–
+                  {dummyBundle?.sessionDates.length ?? 6})
+                </span>
               </span>
+
+              <div className="inline-flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800">
+                {([3, 6, 9, 12] as DummyDurationMonths[]).map((m) => {
+                  const isActive =
+                    dummySpanMode === `${m}_months` ||
+                    (m === 12 && dummySpanMode === 'full_12_months') ||
+                    (dummySpanMode === 'to_end_date' && dummyBundle?.activeMonths === m);
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => applyDummyDurationPreset(m)}
+                      className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                        isActive
+                          ? 'bg-amber-600 text-white'
+                          : 'text-slate-600 dark:text-slate-300 hover:bg-amber-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {m} Bln
+                    </button>
+                  );
+                })}
+                <button
+                  type="button"
+                  onClick={() => setDummySpanMode('to_end_date')}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
+                    dummySpanMode === 'to_end_date'
+                      ? 'bg-slate-800 text-white dark:bg-slate-700'
+                      : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'
+                  }`}
+                >
+                  Sesuai Tgl
+                </button>
+              </div>
 
               <div className="flex flex-wrap items-center gap-1.5">
                 <label className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
@@ -4537,31 +4833,6 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 </div>
               )}
 
-              <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700">
-                <button
-                  type="button"
-                  onClick={() => setDummySpanMode('to_end_date')}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
-                    dummySpanMode === 'to_end_date'
-                      ? 'bg-amber-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  Sesi Mulai–Akhir
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setDummySpanMode('full_12_months')}
-                  className={`px-2 py-0.5 rounded-md text-[11px] font-semibold cursor-pointer ${
-                    dummySpanMode === 'full_12_months'
-                      ? 'bg-amber-600 text-white'
-                      : 'text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  Sesi Penuh 12 Bln
-                </button>
-              </div>
-
               <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-300 cursor-pointer">
                 <input
                   type="checkbox"
@@ -4600,6 +4871,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     selectedStudents,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
+                    visiblePeriodes:
+                      dummyEnabled && dummyBundle ? dummyBundle.includedPeriodes : undefined,
+                    activeSessionCount:
+                      dummyEnabled && dummyBundle ? dummyBundle.sessionDates.length : undefined,
                     currentUser: primaryReportUser,
                     guruBundles: exportGuruBundles,
                   },
@@ -4650,6 +4925,20 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     selectedStudents,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
+                    visiblePeriodes:
+                      dummyEnabled && dummyBundle ? dummyBundle.includedPeriodes : undefined,
+                    activeSessionCount:
+                      dummyEnabled && dummyBundle ? dummyBundle.sessionDates.length : undefined,
+                    dummyMeta:
+                      dummyEnabled && dummyBundle
+                        ? {
+                            startDate: dummyStartDate,
+                            effectiveEndDate: dummyBundle.effectiveEndDate,
+                            activeMonths: dummyBundle.activeMonths,
+                            periodRanges: dummyBundle.periodRanges,
+                            sessionDates: dummyBundle.sessionDates,
+                          }
+                        : null,
                     currentUser: primaryReportUser,
                     guruBundles: exportGuruBundles,
                   },
@@ -4677,6 +4966,20 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     multiStudentOrder,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
+                    visiblePeriodes:
+                      dummyEnabled && dummyBundle ? dummyBundle.includedPeriodes : undefined,
+                    activeSessionCount:
+                      dummyEnabled && dummyBundle ? dummyBundle.sessionDates.length : undefined,
+                    dummyMeta:
+                      dummyEnabled && dummyBundle
+                        ? {
+                            startDate: dummyStartDate,
+                            effectiveEndDate: dummyBundle.effectiveEndDate,
+                            activeMonths: dummyBundle.activeMonths,
+                            periodRanges: dummyBundle.periodRanges,
+                            sessionDates: dummyBundle.sessionDates,
+                          }
+                        : null,
                     currentUser: primaryReportUser,
                     guruBundles: exportGuruBundles,
                   });
@@ -4713,6 +5016,20 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     multiStudentOrder,
                     logs: classLogsForSheets,
                     lampiranBPeriode,
+                    visiblePeriodes:
+                      dummyEnabled && dummyBundle ? dummyBundle.includedPeriodes : undefined,
+                    activeSessionCount:
+                      dummyEnabled && dummyBundle ? dummyBundle.sessionDates.length : undefined,
+                    dummyMeta:
+                      dummyEnabled && dummyBundle
+                        ? {
+                            startDate: dummyStartDate,
+                            effectiveEndDate: dummyBundle.effectiveEndDate,
+                            activeMonths: dummyBundle.activeMonths,
+                            periodRanges: dummyBundle.periodRanges,
+                            sessionDates: dummyBundle.sessionDates,
+                          }
+                        : null,
                     currentUser: primaryReportUser,
                     guruBundles: exportGuruBundles,
                   });

@@ -12,11 +12,16 @@ import {
   EyeOff,
   Sparkles,
   Upload,
+  GraduationCap,
+  RefreshCw,
+  CheckCircle2,
 } from 'lucide-react';
 import { doc, setDoc, writeBatch } from 'firebase/firestore';
 import {
+  activateStudentAccountsBatch,
   COLLECTIONS,
   db,
+  findStudentSiswaAccount,
   handleFirestoreError,
   OperationType,
   sanitizeUserForFirestore,
@@ -97,6 +102,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const [editError, setEditError] = useState('');
 
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const [activatingStudents, setActivatingStudents] = useState(false);
+  const [studentActivationNotice, setStudentActivationNotice] = useState('');
+  const [studentActivationError, setStudentActivationError] = useState('');
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
 
@@ -167,14 +175,19 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       setNama(st.nama_lengkap);
       setNip(st.nis || st.nisn || st.whatsapp || '');
       setJabatan(`Murid Kelas ${st.kelas}`);
+      setPassword(st.nisn?.trim() || '123');
     } else {
       setNama(st.nama_ayah || st.nama_ibu || `Wali ${st.nama_lengkap}`);
       setNip(st.kontak_ortu || st.perwalian_induk?.hp_ayah || st.perwalian_induk?.hp_ibu || `ortu-${st.nis}`);
       setJabatan(`Wali Murid dari ${st.nama_lengkap}`);
+      setPassword('123');
     }
-    setPassword('123');
     setActionError('');
-    setNotice(`Formulir diisi otomatis untuk akun ${targetRole} dari data ${st.nama_lengkap}. Silakan cek lalu klik Simpan Akun.`);
+    setNotice(
+      targetRole === 'Siswa'
+        ? `Formulir diisi otomatis untuk akun Siswa ${st.nama_lengkap} (User: NIS, Password: ${st.nisn?.trim() ? 'NISN' : '123'}). Silakan cek lalu klik Simpan Akun.`
+        : `Formulir diisi otomatis untuk akun ${targetRole} dari data ${st.nama_lengkap}. Silakan cek lalu klik Simpan Akun.`
+    );
   };
 
   const handleAddAccount = async (e: React.FormEvent) => {
@@ -527,9 +540,12 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
         throw new Error('Tidak ada baris akun baru yang valid (atau semua NIP_Login sudah terdaftar).');
       }
 
-      const batch = writeBatch(db);
-      imported.forEach((u) => batch.set(doc(db, COLLECTIONS.users, u.id), u));
-      await batch.commit();
+      for (let i = 0; i < imported.length; i += 400) {
+        const chunk = imported.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((u) => batch.set(doc(db, COLLECTIONS.users, u.id), u));
+        await batch.commit();
+      }
       setNotice(`Berhasil mengimpor ${imported.length} akun pengguna.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal mengimpor data akun.');
@@ -546,19 +562,178 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     ]);
 
   const studentsMissingAccount = scopedStudents.filter((st) => {
-    const hasStudentAcc = users.some(
-      (u) => u.role === 'Siswa' && u.linked_student_id === st.id
-    );
+    const hasStudentAcc = Boolean(findStudentSiswaAccount(st, users));
     const hasParentAcc = users.some(
       (u) => u.role === 'Orang Tua' && u.linked_student_id === st.id
     );
     return !hasStudentAcc || !hasParentAcc;
   });
 
+  const eligibleStudents = scopedStudents.filter(
+    (st) => Boolean((st.nis || '').trim()) && Boolean((st.nisn || '').trim())
+  );
+  const missingNisOrNisnCount = scopedStudents.length - eligibleStudents.length;
+  const notActivatedStudents = eligibleStudents.filter(
+    (st) => !findStudentSiswaAccount(st, users)
+  );
+  const outOfSyncSiswaStudents = eligibleStudents.filter((st) => {
+    const existing = findStudentSiswaAccount(st, users);
+    if (!existing) return false;
+    return (
+      existing.nip.trim() !== (st.nis || '').trim() ||
+      existing.password !== (st.nisn || '').trim() ||
+      existing.linked_student_id !== st.id ||
+      existing.nama.trim() !== (st.nama_lengkap || '').trim()
+    );
+  });
+  const activeSyncedStudentsCount =
+    eligibleStudents.length - notActivatedStudents.length - outOfSyncSiswaStudents.length;
+
+  const handleBulkActivateStudents = async (syncExisting: boolean) => {
+    if (!canManage) return;
+    setStudentActivationError('');
+    setStudentActivationNotice('');
+    setActionError('');
+    setNotice('');
+    setActivatingStudents(true);
+    try {
+      const summary = await activateStudentAccountsBatch(scopedStudents, users, {
+        syncExisting,
+      });
+      const parts: string[] = [];
+      if (summary.createdCount > 0) {
+        parts.push(`${summary.createdCount} akun siswa baru diaktifkan`);
+      }
+      if (summary.updatedCount > 0) {
+        parts.push(`${summary.updatedCount} akun siswa disinkronkan ke NIS & NISN`);
+      }
+      if (summary.skippedMissing > 0) {
+        parts.push(`${summary.skippedMissing} siswa dilewati karena NIS atau NISN belum diisi`);
+      }
+      if (summary.skippedConflict > 0) {
+        parts.push(
+          `${summary.skippedConflict} dilewati karena NIS bentrok (${summary.conflictNames.slice(0, 3).join(', ')})`
+        );
+      }
+
+      if (summary.createdCount === 0 && summary.updatedCount === 0) {
+        if (summary.skippedMissing > 0 || summary.skippedConflict > 0) {
+          setStudentActivationError(
+            `Belum ada akun yang diaktifkan. ${parts.join(' · ')}.`
+          );
+        } else {
+          setStudentActivationNotice(
+            'Semua akun siswa yang memiliki NIS dan NISN sudah aktif dan sinkron.'
+          );
+        }
+      } else {
+        const msg = `Berhasil: ${parts.join(' · ')}. Siswa kini dapat login dengan Username = NIS dan Kata Sandi = NISN.`;
+        setStudentActivationNotice(msg);
+        setNotice(msg);
+      }
+    } catch (err) {
+      setStudentActivationError(
+        err instanceof Error ? err.message : 'Gagal mengaktifkan akun siswa.'
+      );
+    } finally {
+      setActivatingStudents(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {focusMode !== 'add_only' && (
         <PerwalianAssignmentPanel users={users} students={students} currentUser={currentUser} />
+      )}
+
+      {canManage && scopedStudents.length > 0 && (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-5 sm:p-6 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                <GraduationCap className="w-5 h-5" />
+              </div>
+              <div>
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  Aktivasi Akun Siswa (User: NIS · Sandi: NISN)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                  Aktifkan akun login untuk semua murid sekaligus memakai <strong>NIS</strong> sebagai ID Login dan <strong>NISN</strong> sebagai kata sandi, atau siswa juga dapat langsung login otomatis menggunakan NIS &amp; NISN masing-masing.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={activatingStudents || eligibleStudents.length === 0}
+                onClick={() => handleBulkActivateStudents(false)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+              >
+                {activatingStudents ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="w-3.5 h-3.5" />
+                )}
+                <span>
+                  {notActivatedStudents.length > 0
+                    ? `Aktifkan ${notActivatedStudents.length} Akun Siswa`
+                    : 'Aktifkan Akun Siswa (NIS/NISN)'}
+                </span>
+              </button>
+
+              {outOfSyncSiswaStudents.length > 0 && (
+                <button
+                  type="button"
+                  disabled={activatingStudents}
+                  onClick={() => handleBulkActivateStudents(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Sinkronkan {outOfSyncSiswaStudents.length} Akun ke NIS &amp; NISN</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+            <div className="px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80">
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">Siap Aktivasi (NIS &amp; NISN)</p>
+              <p className="text-base font-extrabold text-slate-900 dark:text-white font-mono-tabular">
+                {eligibleStudents.length} <span className="text-[11px] font-medium text-slate-500">/ {scopedStudents.length}</span>
+              </p>
+            </div>
+            <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/60">
+              <p className="text-[11px] text-emerald-700 dark:text-emerald-300">Aktif (NIS &amp; NISN)</p>
+              <p className="text-base font-extrabold text-emerald-700 dark:text-emerald-300 font-mono-tabular">
+                {activeSyncedStudentsCount}
+              </p>
+            </div>
+            <div className="px-3.5 py-2.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-800/60">
+              <p className="text-[11px] text-blue-700 dark:text-blue-300">Belum Diaktifkan</p>
+              <p className="text-base font-extrabold text-blue-700 dark:text-blue-300 font-mono-tabular">
+                {notActivatedStudents.length}
+              </p>
+            </div>
+            <div className="px-3.5 py-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60">
+              <p className="text-[11px] text-amber-700 dark:text-amber-300">Perlu Sinkron / Data Kurang</p>
+              <p className="text-base font-extrabold text-amber-700 dark:text-amber-300 font-mono-tabular">
+                {outOfSyncSiswaStudents.length} <span className="text-[11px] font-medium">/ {missingNisOrNisnCount} blm NISN</span>
+              </p>
+            </div>
+          </div>
+
+          {studentActivationNotice && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-xs font-medium text-emerald-800 dark:text-emerald-200">
+              {studentActivationNotice}
+            </div>
+          )}
+          {studentActivationError && (
+            <div className="px-3.5 py-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-xs font-medium text-rose-700 dark:text-rose-300">
+              {studentActivationError}
+            </div>
+          )}
+        </div>
       )}
 
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl p-6 space-y-4">

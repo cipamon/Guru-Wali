@@ -1607,7 +1607,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        1. Pilihan Rencana Pasca Lulus
+                        1. Rencana Setelah Lulus (Kuliah / Bekerja / Gap-year)
                       </label>
                       <select
                         value={mandiriDraft.rencana_lulus}
@@ -1626,7 +1626,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                        2. Program Studi / Bidang Kerja Pilihan
+                        2. Jika kuliah, program studi yang akan dipilih
                       </label>
                       <input
                         type="text"
@@ -1642,7 +1642,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
-                      3. Deskripsi Diri, Potensi &amp; Minat Utama
+                      3. Jelaskan tentang diri Anda dan apa yang akan Anda lakukan setelah lulus dari {(appConfig?.school_name || '').trim() || 'Sekolah'}!
                     </label>
                     <textarea
                       rows={2}
@@ -1657,7 +1657,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                   <div>
                     <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
                       <label className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-                        4. Langkah Pencapaian Target Pasca Lulus
+                        4. Jelaskan langkah yang harus Anda lakukan untuk mencapainya!
                       </label>
                       <button
                         type="button"
@@ -1972,7 +1972,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
               <div className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div>
-                    <label className="block text-xs font-semibold mb-1">Pilihan Pasca Lulus</label>
+                    <label className="block text-xs font-semibold mb-1">Rencana Setelah Lulus (Kuliah / Bekerja / Gap-year)</label>
                     <select
                       value={editingStudent.rencana_lulus}
                       onChange={(e) =>
@@ -1989,7 +1989,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                     </select>
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold mb-1">Program Studi Pilihan</label>
+                    <label className="block text-xs font-semibold mb-1">Jika kuliah, program studi yang akan dipilih</label>
                     <input
                       type="text"
                       value={editingStudent.prodi_pilihan}
@@ -2002,7 +2002,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-xs font-semibold mb-1">Deskripsi Diri &amp; Rencana Pasca Lulus</label>
+                  <label className="block text-xs font-semibold mb-1">
+                    Jelaskan tentang diri Anda dan apa yang akan Anda lakukan setelah lulus dari {(appConfig?.school_name || '').trim() || 'Sekolah'}!
+                  </label>
                   <textarea
                     rows={2}
                     value={editingStudent.deskripsi_diri}
@@ -2015,7 +2017,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
 
                 <div>
                   <div className="flex items-center justify-between mb-1">
-                    <label className="text-xs font-semibold">Langkah Pencapaian</label>
+                    <label className="text-xs font-semibold">Jelaskan langkah yang harus Anda lakukan untuk mencapainya!</label>
                     <button
                       type="button"
                       onClick={() => handleAiLangkahLulus('modal')}

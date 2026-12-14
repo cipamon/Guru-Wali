@@ -1005,7 +1005,7 @@ export async function seedFullEcosystem(): Promise<void> {
       nama: 'Bimo Setiawan',
       nip: '20241101',
       role: 'Siswa',
-      password: '123',
+      password: '0084512301',
       linked_student_id: 'std-bimo-01',
       jabatan: 'Murid Kelas XI MIPA 1',
       created_at: now,
@@ -1260,6 +1260,159 @@ export function sanitizeUserForFirestore(u: WcUser): WcUser {
     ...(foto ? { foto_url: foto } : {}),
     ...(ttd ? { ttd_url: ttd } : {}),
     ...(createdAt ? { created_at: createdAt } : {}),
+  };
+}
+
+export function findStudentSiswaAccount(st: WcStudent, users: WcUser[]): WcUser | undefined {
+  const byLink = users.find((u) => u.role === 'Siswa' && u.linked_student_id === st.id);
+  if (byLink) return byLink;
+  const cleanNis = (st.nis || '').trim().toLowerCase();
+  if (!cleanNis) return undefined;
+  return users.find(
+    (u) =>
+      u.role === 'Siswa' &&
+      !u.linked_student_id &&
+      u.nip.trim().toLowerCase() === cleanNis
+  );
+}
+
+export function findStudentByNisAndNisn(
+  students: WcStudent[],
+  nisInput: string,
+  nisnInput: string
+): WcStudent | undefined {
+  const cleanNis = nisInput.trim().toLowerCase();
+  const cleanNisn = nisnInput.trim();
+  if (!cleanNis || !cleanNisn) return undefined;
+  return students.find((s) => {
+    const sNis = (s.nis || '').trim().toLowerCase();
+    const sNisn = (s.nisn || '').trim();
+    return Boolean(sNis) && Boolean(sNisn) && sNis === cleanNis && sNisn === cleanNisn;
+  });
+}
+
+export function buildStudentNisNisnAccount(
+  st: WcStudent,
+  existingUser?: WcUser,
+  existingUsers: WcUser[] = []
+): WcUser {
+  const cleanNis = (st.nis || '').trim();
+  const cleanNisn = (st.nisn || '').trim();
+  const baseId = sanitizeSafeId(`usr-siswa-${st.id}`, 'usr-siswa');
+  const idCollision = existingUsers.some((u) => u.id === baseId && u.role !== 'Siswa');
+  const resolvedId =
+    existingUser?.id ||
+    (idCollision ? sanitizeSafeId(`${baseId}-${Date.now().toString(36)}`, 'usr-siswa') : baseId);
+
+  return sanitizeUserForFirestore({
+    id: resolvedId,
+    nama: (st.nama_lengkap || existingUser?.nama || 'Murid').trim(),
+    nip: cleanNis,
+    role: 'Siswa',
+    password: cleanNisn,
+    linked_student_id: st.id,
+    jabatan:
+      existingUser?.jabatan?.trim() ||
+      (st.kelas?.trim() ? `Murid Kelas ${st.kelas.trim()}` : 'Peserta Didik'),
+    ...(existingUser?.foto_url?.trim()
+      ? { foto_url: existingUser.foto_url.trim() }
+      : st.foto_url?.trim()
+        ? { foto_url: st.foto_url.trim() }
+        : {}),
+    created_at: existingUser?.created_at || new Date().toISOString(),
+  });
+}
+
+export interface StudentActivationSummary {
+  createdCount: number;
+  updatedCount: number;
+  skippedMissing: number;
+  skippedConflict: number;
+  conflictNames: string[];
+}
+
+export async function activateStudentAccountsBatch(
+  targetStudents: WcStudent[],
+  existingUsers: WcUser[],
+  options: { syncExisting?: boolean } = {}
+): Promise<StudentActivationSummary> {
+  const occupiedNips = new Map<string, string>();
+  existingUsers.forEach((u) => {
+    const k = (u.nip || '').trim().toLowerCase();
+    if (k && !occupiedNips.has(k)) {
+      occupiedNips.set(k, u.id);
+    }
+  });
+
+  const toWrite: WcUser[] = [];
+  let createdCount = 0;
+  let updatedCount = 0;
+  let skippedMissing = 0;
+  let skippedConflict = 0;
+  const conflictNames: string[] = [];
+
+  for (const st of targetStudents) {
+    const cleanNis = (st.nis || '').trim();
+    const cleanNisn = (st.nisn || '').trim();
+    if (!cleanNis || !cleanNisn) {
+      skippedMissing += 1;
+      continue;
+    }
+
+    const nisLower = cleanNis.toLowerCase();
+    const existingSiswa = findStudentSiswaAccount(st, existingUsers);
+    const occupantId = occupiedNips.get(nisLower);
+
+    if (occupantId && (!existingSiswa || occupantId !== existingSiswa.id)) {
+      skippedConflict += 1;
+      conflictNames.push(st.nama_lengkap || cleanNis);
+      continue;
+    }
+
+    if (existingSiswa) {
+      if (!options.syncExisting) continue;
+      const needsUpdate =
+        existingSiswa.nip.trim() !== cleanNis ||
+        existingSiswa.password !== cleanNisn ||
+        existingSiswa.linked_student_id !== st.id ||
+        existingSiswa.nama.trim() !== (st.nama_lengkap || '').trim();
+      if (!needsUpdate) continue;
+
+      const oldNisLower = existingSiswa.nip.trim().toLowerCase();
+      if (oldNisLower && oldNisLower !== nisLower && occupiedNips.get(oldNisLower) === existingSiswa.id) {
+        occupiedNips.delete(oldNisLower);
+      }
+      const nextUser = buildStudentNisNisnAccount(st, existingSiswa, existingUsers);
+      occupiedNips.set(nisLower, nextUser.id);
+      toWrite.push(nextUser);
+      updatedCount += 1;
+    } else {
+      const nextUser = buildStudentNisNisnAccount(st, undefined, existingUsers);
+      occupiedNips.set(nisLower, nextUser.id);
+      toWrite.push(nextUser);
+      createdCount += 1;
+    }
+  }
+
+  for (let i = 0; i < toWrite.length; i += 400) {
+    const chunk = toWrite.slice(i, i + 400);
+    const batch = writeBatch(db);
+    chunk.forEach((u) => {
+      batch.set(doc(db, COLLECTIONS.users, u.id), u);
+    });
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, COLLECTIONS.users);
+    }
+  }
+
+  return {
+    createdCount,
+    updatedCount,
+    skippedMissing,
+    skippedConflict,
+    conflictNames,
   };
 }
 
