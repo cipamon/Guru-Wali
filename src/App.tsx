@@ -34,6 +34,7 @@ import {
   docRef,
   handleFirestoreError,
   OperationType,
+  resolveCoverConfig,
   resolveLinkedStudentForUser,
   sanitizeUserForFirestore,
   seedFullEcosystem,
@@ -261,10 +262,8 @@ function WaliConnectApp() {
                 data.ttd_landscape?.stempel_kepsek_transform ??
                 DEFAULT_PRINT_CONFIG.ttd_landscape!.stempel_kepsek_transform,
             },
-            cover_config: {
-              ...DEFAULT_PRINT_CONFIG.cover_config!,
-              ...(data.cover_config || {}),
-            },
+            cover_config: resolveCoverConfig(data),
+            ...(data.table_styles ? { table_styles: data.table_styles } : {}),
           });
         }
       },
@@ -573,7 +572,7 @@ function WaliConnectApp() {
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 lg:pl-64 flex flex-col min-w-0">
+      <div className="app-main-wrap flex-1 lg:pl-64 flex flex-col min-w-0">
         {/* Top Bar */}
         <header className="no-print sticky top-0 z-20 px-4 sm:px-6 pt-3.5 pb-2 flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0 flex-1">
@@ -657,7 +656,7 @@ function WaliConnectApp() {
         </header>
 
         {/* Active View Content */}
-        <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
+        <main className="app-main-content flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
           {currentUser.role === 'Guru Wali' &&
             anyPerwalianConfigured &&
             myPerwalianStudents.length === 0 &&
@@ -759,6 +758,7 @@ function WaliConnectApp() {
           {currentMenu.id === 'print_f4' && (
             <PrintSystemView
               config={printConfig}
+              appConfig={appConfig}
               students={effectiveStudents}
               logs={effectiveLogs}
               currentUser={currentUser}

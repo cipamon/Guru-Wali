@@ -7,6 +7,8 @@ import {
   BorderStyle,
   convertMillimetersToTwip,
   Document,
+  HeightRule,
+  HorizontalPositionRelativeFrom,
   ImageRun,
   Packer,
   PageOrientation,
@@ -15,7 +17,9 @@ import {
   TableCell,
   TableRow,
   TextRun,
+  TextWrappingType,
   VerticalAlign,
+  VerticalPositionRelativeFrom,
   WidthType,
 } from 'docx';
 import { calcAttendancePct, getImageCandidateUrls, normalizeExternalImageUrl } from './imageUtils';
@@ -30,6 +34,7 @@ import {
   resolveCoverDetails,
   resolveStudentInduk,
 } from './firebase';
+import { resolveTableStyle } from './tableStyles';
 import type {
   CoverElementKey,
   CoverElementTransform,
@@ -37,10 +42,12 @@ import type {
   KopLine,
   PaperOrientation,
   PrintDocumentType,
+  PrintTableId,
   SheetKey,
   SignatureImageTransform,
   SignatureRow,
   SignatureSettings,
+  TableStyleConfig,
   WcLog,
   WcPrintConfig,
   WcStudent,
@@ -1501,6 +1508,24 @@ function rotatePointAround(
   return [cx + rx * cos - ry * sin, cy + rx * sin + ry * cos];
 }
 
+function cubicBezierPt(
+  p0: [number, number],
+  p1: [number, number],
+  p2: [number, number],
+  p3: [number, number],
+  t: number
+): [number, number] {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  return [
+    uuu * p0[0] + 3 * uu * t * p1[0] + 3 * u * tt * p2[0] + ttt * p3[0],
+    uuu * p0[1] + 3 * uu * t * p1[1] + 3 * u * tt * p2[1] + ttt * p3[1],
+  ];
+}
+
 function drawCoverOrnamentsPdf(
   doc: jsPDF,
   pageW: number,
@@ -1517,90 +1542,109 @@ function drawCoverOrnamentsPdf(
   const lDy = leftT?.dy ?? 0;
   const lScale = leftT?.scale ?? 1;
   const lRot = leftT?.rotate ?? 0;
+  const boxL = (isLandscape ? 48 : 64) * lScale;
   const lOriginX = lDx;
   const lOriginY = pageH + lDy;
-  const rMain = (isLandscape ? 36 : 48) * lScale;
-  const ptL = (px: number, py: number) =>
-    rotatePointAround(px + lDx, py + lDy, lOriginX, lOriginY, lRot);
+  const ptL = (svgX: number, svgY: number): [number, number] => {
+    const ux = (svgX / 260) * boxL;
+    const uy = pageH - ((260 - svgY) / 260) * boxL;
+    return rotatePointAround(ux + lDx, uy + lDy, lOriginX, lOriginY, lRot);
+  };
 
-  // Bottom-left filled quarter dome using polygon segments
-  const steps = 28;
+  // Bottom-left filled curved dome matching SVG: M 0 38 C 122 40 198 130 198 260 L 0 260 Z
+  const steps = 32;
   doc.setFillColor(ar, ag, ab);
-  const pts: [number, number][] = [ptL(0, pageH)];
+  const cornerL = ptL(0, 260);
+  const domePts: [number, number][] = [];
   for (let i = 0; i <= steps; i++) {
-    const t = (Math.PI / 2) * (i / steps);
-    pts.push(ptL(Math.sin(t) * rMain, pageH - Math.cos(t) * rMain));
+    const [sx, sy] = cubicBezierPt([0, 38], [122, 40], [198, 130], [198, 260], i / steps);
+    domePts.push(ptL(sx, sy));
   }
-  for (let i = 1; i < pts.length - 1; i++) {
+  for (let i = 0; i < domePts.length - 1; i++) {
     doc.triangle(
-      pts[0][0],
-      pts[0][1],
-      pts[i][0],
-      pts[i][1],
-      pts[i + 1][0],
-      pts[i + 1][1],
+      cornerL[0],
+      cornerL[1],
+      domePts[i][0],
+      domePts[i][1],
+      domePts[i + 1][0],
+      domePts[i + 1][1],
       'F'
     );
   }
 
-  // Golden inner curve arc
+  // Golden inner curve arc: M 0 70 C 102 72 174 146 174 260 (strokeWidth=10)
   doc.setDrawColor(sr, sg, sb);
-  doc.setLineWidth(2.4 * lScale);
-  const rGold = rMain * 0.88;
+  doc.setLineWidth(Math.max(0.5, (10 / 260) * boxL));
   for (let i = 0; i < steps; i++) {
-    const t0 = (Math.PI / 2) * (i / steps);
-    const t1 = (Math.PI / 2) * ((i + 1) / steps);
-    const [xA, yA] = ptL(Math.sin(t0) * rGold, pageH - Math.cos(t0) * rGold);
-    const [xB, yB] = ptL(Math.sin(t1) * rGold, pageH - Math.cos(t1) * rGold);
+    const [sx0, sy0] = cubicBezierPt([0, 70], [102, 72], [174, 146], [174, 260], i / steps);
+    const [sx1, sy1] = cubicBezierPt([0, 70], [102, 72], [174, 146], [174, 260], (i + 1) / steps);
+    const [xA, yA] = ptL(sx0, sy0);
+    const [xB, yB] = ptL(sx1, sy1);
     doc.line(xA, yA, xB, yB);
   }
 
-  // Outer dashed golden arc
-  doc.setLineWidth(0.9 * lScale);
-  const rDash = rMain * 1.09;
+  // Outer dashed golden arc: M 0 42 C 138 46 218 134 218 260 (strokeWidth=3.2)
+  doc.setLineWidth(Math.max(0.3, (3.2 / 260) * boxL));
   for (let i = 0; i < steps; i += 2) {
-    const t0 = (Math.PI / 2) * (i / steps);
-    const t1 = (Math.PI / 2) * ((i + 1) / steps);
-    const [xA, yA] = ptL(Math.sin(t0) * rDash, pageH - Math.cos(t0) * rDash);
-    const [xB, yB] = ptL(Math.sin(t1) * rDash, pageH - Math.cos(t1) * rDash);
+    const [sx0, sy0] = cubicBezierPt([0, 42], [138, 46], [218, 134], [218, 260], i / steps);
+    const [sx1, sy1] = cubicBezierPt([0, 42], [138, 46], [218, 134], [218, 260], (i + 1) / steps);
+    const [xA, yA] = ptL(sx0, sy0);
+    const [xB, yB] = ptL(sx1, sy1);
     doc.line(xA, yA, xB, yB);
   }
 
-  // Accent dot along outer ring
+  // Accent circle dot: cx=198, cy=182, r=14
   doc.setFillColor(ar, ag, ab);
-  const [dotX, dotY] = ptL(rMain * 0.96, pageH - rMain * 0.42);
-  doc.circle(dotX, dotY, 3.2 * lScale, 'F');
+  const [dotX, dotY] = ptL(198, 182);
+  doc.circle(dotX, dotY, (14 / 260) * boxL, 'F');
 
-  // Bottom-right diagonal geometric lines
+  // Bottom-right diagonal geometric ribbon ornament matching SVG viewBox="0 0 340 150"
   const rDx = rightT?.dx ?? 0;
   const rDy = rightT?.dy ?? 0;
   const rScale = rightT?.scale ?? 1;
   const rRot = rightT?.rotate ?? 0;
+  const boxRW = (isLandscape ? 64 : 86) * rScale;
+  const boxRH = (isLandscape ? 28 : 38) * rScale;
   const rOriginX = pageW + rDx;
   const rOriginY = pageH + rDy;
-  const rw = (isLandscape ? 58 : 76) * rScale;
-  const rh = (isLandscape ? 24 : 32) * rScale;
-  const x0 = pageW - rw;
-  const y0 = pageH - rh;
-  const ptR = (px: number, py: number) =>
-    rotatePointAround(px + rDx, py + rDy, rOriginX, rOriginY, rRot);
+  const ptR = (svgX: number, svgY: number): [number, number] => {
+    const ux = pageW - ((340 - svgX) / 340) * boxRW;
+    const uy = pageH - ((150 - svgY) / 150) * boxRH;
+    return rotatePointAround(ux + rDx, uy + rDy, rOriginX, rOriginY, rRot);
+  };
 
-  const lineSeg = (ax: number, ay: number, bx: number, by: number) => {
+  const lineSvg = (ax: number, ay: number, bx: number, by: number) => {
     const [xA, yA] = ptR(ax, ay);
     const [xB, yB] = ptR(bx, by);
     doc.line(xA, yA, xB, yB);
   };
 
   doc.setDrawColor(ar, ag, ab);
-  doc.setLineWidth(1.0 * rScale);
-  lineSeg(x0 + rw * 0.14, pageH, x0 + rw * 0.44, y0 + rh * 0.36);
-  lineSeg(x0 + rw * 0.44, y0 + rh * 0.36, x0 + rw * 0.67, y0 + rh * 0.36);
-  lineSeg(x0 + rw * 0.67, y0 + rh * 0.36, x0 + rw * 0.85, y0);
+  doc.setLineWidth(Math.max(0.4, (4 / 340) * boxRW));
+  lineSvg(45, 150, 150, 56);
+  lineSvg(150, 56, 226, 56);
+  lineSvg(226, 56, 290, 0);
 
-  doc.setLineWidth(0.7 * rScale);
-  lineSeg(x0 + rw * 0.35, pageH, x0 + rw * 0.55, y0 + rh * 0.6);
-  lineSeg(x0 + rw * 0.55, y0 + rh * 0.6, x0 + rw * 0.75, y0 + rh * 0.6);
-  lineSeg(x0 + rw * 0.75, y0 + rh * 0.6, pageW, y0 + rh * 0.1);
+  doc.setLineWidth(Math.max(0.3, (2.8 / 340) * boxRW));
+  lineSvg(120, 150, 185, 92);
+  lineSvg(185, 92, 252, 92);
+  lineSvg(252, 92, 340, 14);
+
+  // Filled polygon 1: 296,0 318,0 266,46 244,46
+  doc.setFillColor(ar, ag, ab);
+  const p1 = [ptR(296, 0), ptR(318, 0), ptR(266, 46), ptR(244, 46)];
+  doc.triangle(p1[0][0], p1[0][1], p1[1][0], p1[1][1], p1[2][0], p1[2][1], 'F');
+  doc.triangle(p1[0][0], p1[0][1], p1[2][0], p1[2][1], p1[3][0], p1[3][1], 'F');
+
+  // Filled polygon 2 (opacity ~0.88): 272,150 340,88 340,104 289,150
+  doc.setFillColor(
+    Math.round(ar * 0.88 + 255 * 0.12),
+    Math.round(ag * 0.88 + 255 * 0.12),
+    Math.round(ab * 0.88 + 255 * 0.12)
+  );
+  const p2 = [ptR(272, 150), ptR(340, 88), ptR(340, 104), ptR(289, 150)];
+  doc.triangle(p2[0][0], p2[0][1], p2[1][0], p2[1][1], p2[2][0], p2[2][1], 'F');
+  doc.triangle(p2[0][0], p2[0][1], p2[2][0], p2[2][1], p2[3][0], p2[3][1], 'F');
 }
 
 function clampExportLogoPx(val?: number): number {
@@ -2092,6 +2136,29 @@ function buildExportFileSuffix(rootCtx: PrintExportContext): string {
   return '';
 }
 
+function buildPdfTableMetrics(
+  config: WcPrintConfig,
+  tableId: PrintTableId,
+  availWidthMm: number,
+  expectedCols: number
+) {
+  const s = resolveTableStyle(config, tableId, expectedCols);
+  const tableWidthMm = Number(((availWidthMm * s.widthPct) / 100).toFixed(2));
+  const sideExtraMargin = Number(((availWidthMm - tableWidthMm) / 2).toFixed(2));
+  const cellPaddingMm = Number((s.cellPadPx * 0.28).toFixed(2));
+  const minCellHeightMm =
+    s.minRowHeightPx > 0 ? Number((s.minRowHeightPx * 0.264583).toFixed(2)) : undefined;
+  const colWidthsMm = s.colWidths.map((pct) => Number(((tableWidthMm * pct) / 100).toFixed(2)));
+  return {
+    fontSize: s.fontSizePt,
+    cellPaddingMm,
+    minCellHeightMm,
+    colWidthsMm,
+    tableWidthMm,
+    sideExtraMargin,
+  };
+}
+
 export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
   const entries = expandPrintBundleTasks(rootCtx);
   if (entries.length === 0) {
@@ -2288,7 +2355,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
         return;
       }
 
-      // Modern Ornamental Cover PDF
+      // Modern Ornamental Cover PDF (uncoupled layout flow + center-origin scaling matching HTML preview)
       if (cover.show_decorations) {
         drawCoverOrnamentsPdf(
           doc,
@@ -2302,163 +2369,303 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
         );
       }
 
-      const scale = isLandscape ? 0.78 : 1;
-      let yCur = isLandscape ? 16 : Math.max(14, cover.top_padding_mm + 6);
-      const logoMm = Math.min(
-        isLandscape ? 54 : 84,
-        Math.max(8, cover.logo_size * 0.27 * tLogos.scale)
-      );
-      const gapMm = Math.max(3, cover.logo_gap * 0.26 * tLogos.scale);
+      const pxToMm = 25.4 / 96;
+      const ptToMm = 25.4 / 72;
+      const scale = isLandscape ? 0.76 : 1;
+      const topPadMm = isLandscape ? Math.min(12, cover.top_padding_mm) : cover.top_padding_mm;
+      let baseY = (isLandscape ? 12 : 14) + topPadMm;
+      const maxContentW = pageW - 32;
 
-      if (showLeft && showRight && leftLogo && rightLogo) {
-        const totalW = logoMm * 2 + gapMm;
-        const startX = (pageW - totalW) / 2 + tLogos.dx;
-        const fL = fitDimensions(leftLogo.width, leftLogo.height, logoMm, logoMm);
-        const fR = fitDimensions(rightLogo.width, rightLogo.height, logoMm, logoMm);
-        doc.addImage(
-          leftLogo.dataUrl,
-          'PNG',
-          startX + (logoMm - fL.w) / 2,
-          yCur + tLogos.dy + (logoMm - fL.h) / 2,
-          fL.w,
-          fL.h
-        );
-        doc.addImage(
-          rightLogo.dataUrl,
-          'PNG',
-          startX + logoMm + gapMm + (logoMm - fR.w) / 2,
-          yCur + tLogos.dy + (logoMm - fR.h) / 2,
-          fR.w,
-          fR.h
-        );
-        yCur += logoMm + (isLandscape ? 8 : 14);
-      } else if ((showLeft && leftLogo) || (showRight && rightLogo)) {
-        const single = showLeft && leftLogo ? leftLogo : rightLogo!;
-        const fitted = fitDimensions(single.width, single.height, logoMm, logoMm);
-        doc.addImage(
-          single.dataUrl,
-          'PNG',
-          (pageW - fitted.w) / 2 + tLogos.dx,
-          yCur + tLogos.dy + (logoMm - fitted.h) / 2,
-          fitted.w,
-          fitted.h
-        );
-        yCur += logoMm + (isLandscape ? 8 : 14);
+      // 1. Logos
+      const baseLogoMm = Math.min(isLandscape ? 88 : 180, Math.max(36, cover.logo_size)) * pxToMm;
+      const baseGapMm = cover.logo_gap * pxToMm;
+      if (cover.show_logos && ((showLeft && leftLogo) || (showRight && rightLogo))) {
+        const logoCy = baseY + 1 + baseLogoMm / 2;
+        const logoMm = Math.min(isLandscape ? 52 : 84, baseLogoMm * tLogos.scale);
+        const gapMm = Math.max(2, baseGapMm * tLogos.scale);
+        if (showLeft && showRight && leftLogo && rightLogo) {
+          const totalW = logoMm * 2 + gapMm;
+          const startX = (pageW - totalW) / 2 + tLogos.dx;
+          const drawY = logoCy - logoMm / 2 + tLogos.dy;
+          const fL = fitDimensions(leftLogo.width, leftLogo.height, logoMm, logoMm);
+          const fR = fitDimensions(rightLogo.width, rightLogo.height, logoMm, logoMm);
+          doc.addImage(
+            leftLogo.dataUrl,
+            'PNG',
+            startX + (logoMm - fL.w) / 2,
+            drawY + (logoMm - fL.h) / 2,
+            fL.w,
+            fL.h
+          );
+          doc.addImage(
+            rightLogo.dataUrl,
+            'PNG',
+            startX + logoMm + gapMm + (logoMm - fR.w) / 2,
+            drawY + (logoMm - fR.h) / 2,
+            fR.w,
+            fR.h
+          );
+        } else {
+          const single = showLeft && leftLogo ? leftLogo : rightLogo!;
+          const fitted = fitDimensions(single.width, single.height, logoMm, logoMm);
+          doc.addImage(
+            single.dataUrl,
+            'PNG',
+            (pageW - fitted.w) / 2 + tLogos.dx,
+            logoCy - fitted.h / 2 + tLogos.dy,
+            fitted.w,
+            fitted.h
+          );
+        }
+        baseY += 2 + baseLogoMm + (isLandscape ? 4 : 8);
       } else {
-        yCur += 12;
+        baseY += isLandscape ? 6 : 10;
       }
 
+      // 2. Title (2-line bold display)
       doc.setTextColor(tr, tg, tb);
       doc.setFont(coverPdfFont, 'bold');
-      if (cover.title_top) {
-        const pt1 = Math.round(cover.title_top_size * scale * 0.85 * tTitle.scale);
-        doc.setFontSize(pt1);
-        doc.text(cover.title_top.toUpperCase(), pageW / 2 + tTitle.dx, yCur + tTitle.dy + pt1 * 0.3, {
-          align: 'center',
-        });
-        yCur += pt1 * 0.42;
-      }
-      if (cover.title_main) {
-        const pt2 = Math.round(cover.title_main_size * scale * 0.85 * tTitle.scale);
-        doc.setFontSize(pt2);
-        doc.text(cover.title_main.toUpperCase(), pageW / 2 + tTitle.dx, yCur + tTitle.dy + pt2 * 0.3, {
-          align: 'center',
-        });
-        yCur += pt2 * 0.42;
-      }
+      const baseTopPt = Math.round(cover.title_top_size * scale);
+      const baseMainPt = Math.round(cover.title_main_size * scale);
+      const hasTopTitle = Boolean(cover.title_top);
+      const hasMainTitle = Boolean(cover.title_main);
+      const topH = hasTopTitle ? baseTopPt * ptToMm * 1.08 : 0;
+      const mainH = hasMainTitle ? baseMainPt * ptToMm * 1.07 : 0;
+      const gapTitleMm = hasTopTitle && hasMainTitle ? 1.0 : 0;
+      const totalTitleH = 2 + topH + gapTitleMm + mainH;
+      const titleCy = baseY + totalTitleH / 2;
 
+      const scaledTopPt = baseTopPt * tTitle.scale;
+      const scaledMainPt = baseMainPt * tTitle.scale;
+      const scaledTopH = hasTopTitle ? scaledTopPt * ptToMm * 1.08 : 0;
+      const scaledMainH = hasMainTitle ? scaledMainPt * ptToMm * 1.07 : 0;
+      const scaledGapTitle = hasTopTitle && hasMainTitle ? 1.0 * tTitle.scale : 0;
+      let curTitleTop = titleCy - (scaledTopH + scaledGapTitle + scaledMainH) / 2 + tTitle.dy;
+
+      if (hasTopTitle) {
+        doc.setFontSize(scaledTopPt);
+        const w1 = doc.getTextWidth(cover.title_top.toUpperCase());
+        const effPt1 = w1 > maxContentW ? scaledTopPt * (maxContentW / w1) : scaledTopPt;
+        doc.setFontSize(effPt1);
+        doc.text(
+          cover.title_top.toUpperCase(),
+          pageW / 2 + tTitle.dx,
+          curTitleTop + effPt1 * ptToMm * 0.82,
+          { align: 'center' }
+        );
+        curTitleTop += scaledTopH + scaledGapTitle;
+      }
+      if (hasMainTitle) {
+        doc.setFontSize(scaledMainPt);
+        const w2 = doc.getTextWidth(cover.title_main.toUpperCase());
+        const effPt2 = w2 > maxContentW ? scaledMainPt * (maxContentW / w2) : scaledMainPt;
+        doc.setFontSize(effPt2);
+        doc.text(
+          cover.title_main.toUpperCase(),
+          pageW / 2 + tTitle.dx,
+          curTitleTop + effPt2 * ptToMm * 0.82,
+          { align: 'center' }
+        );
+      }
+      baseY += totalTitleH;
+
+      // 3. Divider
       if (cover.show_divider) {
-        const divMm = Math.min(pageW - 30, Math.max(16, cover.divider_width * 0.26 * scale * tDivider.scale));
-        const divH = Math.min(4.2, Math.max(0.6, (cover.divider_height ?? 5) * 0.265 * tDivider.scale));
+        const divTop = baseY + (isLandscape ? 1.1 : 2.1) + 2.1;
+        const baseDivH = Math.min(14, Math.max(2, cover.divider_height ?? 5)) * pxToMm;
+        const divCy = divTop + baseDivH / 2;
+        const divMm = Math.min(
+          pageW - 24,
+          Math.max(12, Math.round(cover.divider_width * scale) * pxToMm * tDivider.scale)
+        );
+        const divH = Math.min(6, Math.max(0.5, baseDivH * tDivider.scale));
         doc.setFillColor(ar, ag, ab);
         doc.roundedRect(
           (pageW - divMm) / 2 + tDivider.dx,
-          yCur + 3 + tDivider.dy,
+          divCy - divH / 2 + tDivider.dy,
           divMm,
           divH,
           divH / 2,
           divH / 2,
           'F'
         );
-        yCur += isLandscape ? 9 : 13;
+        baseY += (isLandscape ? 2.7 : 5.8) + 4.2 + baseDivH;
       } else {
-        yCur += 6;
+        baseY += 4.2;
       }
 
+      // 4. Subtitle + Year
       doc.setFont(coverPdfFont, 'bold');
-      if (cover.subtitle_line1) {
-        const sPt = Math.round(cover.subtitle_size * scale * tSub.scale);
-        doc.setFontSize(sPt);
-        doc.text(cover.subtitle_line1, pageW / 2 + tSub.dx, yCur + 4 + tSub.dy, {
+      const baseSubPt = Math.round(cover.subtitle_size * scale);
+      const baseYearPt = Math.round(cover.year_size * scale);
+      const hasSub1 = Boolean(cover.subtitle_line1);
+      const hasYear = Boolean(yearText);
+      const subH1 = hasSub1 ? baseSubPt * ptToMm * 1.32 : 0;
+      const subH2 = hasYear ? baseYearPt * ptToMm * 1.32 : 0;
+      const subGapMm = hasSub1 && hasYear ? (isLandscape ? 0.6 : 1.1) : 0;
+      const totalSubH = 2 + subH1 + subGapMm + subH2;
+      const subCy = baseY + totalSubH / 2;
+
+      const sPtRaw = baseSubPt * tSub.scale;
+      const yPtRaw = baseYearPt * tSub.scale;
+      const sH = hasSub1 ? sPtRaw * ptToMm * 1.32 : 0;
+      const yH = hasYear ? yPtRaw * ptToMm * 1.32 : 0;
+      const sGap = hasSub1 && hasYear ? (isLandscape ? 0.6 : 1.1) * tSub.scale : 0;
+      let curSubTop = subCy - (sH + sGap + yH) / 2 + tSub.dy;
+
+      if (hasSub1) {
+        doc.setFontSize(sPtRaw);
+        const wSub = doc.getTextWidth(cover.subtitle_line1);
+        const effSPt = wSub > maxContentW ? sPtRaw * (maxContentW / wSub) : sPtRaw;
+        doc.setFontSize(effSPt);
+        doc.text(
+          cover.subtitle_line1,
+          pageW / 2 + tSub.dx,
+          curSubTop + effSPt * ptToMm * 0.92,
+          { align: 'center' }
+        );
+        curSubTop += sH + sGap;
+      }
+      if (hasYear) {
+        doc.setFontSize(yPtRaw);
+        const wYr = doc.getTextWidth(yearText);
+        const effYPt = wYr > maxContentW ? yPtRaw * (maxContentW / wYr) : yPtRaw;
+        doc.setFontSize(effYPt);
+        doc.text(yearText, pageW / 2 + tSub.dx, curSubTop + effYPt * ptToMm * 0.92, {
           align: 'center',
         });
-        yCur += Math.max(6, sPt * 0.48);
       }
-      if (yearText) {
-        const yPt = Math.round(cover.year_size * scale * tSub.scale);
-        doc.setFontSize(yPt);
-        doc.text(yearText, pageW / 2 + tSub.dx, yCur + 4 + tSub.dy, { align: 'center' });
-        yCur += Math.max(7, yPt * 0.5);
-      }
+      baseY += totalSubH;
 
+      // 5. Rounded Pill Badge
       if (badgeText) {
-        yCur += isLandscape ? 8 : 16;
-        const pctWidth = Math.min(96, Math.max(25, cover.badge_width ?? 76)) / 100;
-        const pillW = Math.min(pageW - 24, pageW * pctWidth * (isLandscape ? 0.82 : 0.92) * tBadge.scale);
+        const marginPillY = isLandscape ? 5.3 : 14.8;
         const hasSub = Boolean(cover.badge_subtext?.trim());
-        const pillH = (hasSub ? 19 : 14) * tBadge.scale;
+        const basePillPt = Math.round(cover.badge_size * scale);
+        const basePillSubPt = Math.max(8.5, Math.round(cover.badge_size * 0.58 * scale));
+        const basePillH =
+          (isLandscape ? 4.2 : 6.4) +
+          basePillPt * ptToMm * 1.35 +
+          (hasSub ? basePillSubPt * ptToMm * 1.3 : 0);
+        const pillCy = baseY + marginPillY + basePillH / 2;
+
+        const pctWidth =
+          Math.min(
+            96,
+            Math.max(25, Math.round((cover.badge_width ?? 76) * (isLandscape ? 0.85 : 1)))
+          ) / 100;
+        const scaledPillPt = basePillPt * tBadge.scale;
+        doc.setFont(coverPdfFont, 'bold');
+        doc.setFontSize(scaledPillPt);
+        const badgeTxtW = doc.getTextWidth(badgeText);
+        const pillMinW = maxContentW * pctWidth * tBadge.scale;
+        const pillW = Math.min(pageW - 16, Math.max(pillMinW, badgeTxtW + 20 * tBadge.scale));
+        const pillH = basePillH * tBadge.scale;
         const pillX = (pageW - pillW) / 2 + tBadge.dx;
-        const pillY = yCur + tBadge.dy;
+        const pillY = pillCy - pillH / 2 + tBadge.dy;
+
         doc.setFillColor(pr, pg, pb);
         doc.roundedRect(pillX, pillY, pillW, pillH, pillH / 2, pillH / 2, 'F');
         doc.setTextColor(ptr, ptg, ptb);
-        doc.setFont(coverPdfFont, 'bold');
-        doc.setFontSize(Math.round(cover.badge_size * scale * tBadge.scale));
-        doc.text(badgeText, pageW / 2 + tBadge.dx, pillY + (hasSub ? 8.2 : 9.2) * tBadge.scale, {
-          align: 'center',
-        });
+
         if (hasSub) {
-          doc.setFont(coverPdfFont, 'normal');
-          doc.setFontSize(Math.max(8, Math.round(cover.badge_size * 0.58 * scale * tBadge.scale)));
-          doc.text(cover.badge_subtext, pageW / 2 + tBadge.dx, pillY + 14.5 * tBadge.scale, {
+          const subPt = basePillSubPt * tBadge.scale;
+          const mainH = scaledPillPt * ptToMm;
+          const subTextH = subPt * ptToMm;
+          const topBlockY = pillY + (pillH - (mainH + subTextH + 1.5 * tBadge.scale)) / 2;
+          doc.setFont(coverPdfFont, 'bold');
+          doc.setFontSize(scaledPillPt);
+          doc.text(badgeText, pageW / 2 + tBadge.dx, topBlockY + mainH * 0.85, {
             align: 'center',
           });
+          doc.setFont(coverPdfFont, 'normal');
+          doc.setFontSize(subPt);
+          doc.text(
+            cover.badge_subtext,
+            pageW / 2 + tBadge.dx,
+            topBlockY + mainH + 1.5 * tBadge.scale + subTextH * 0.85,
+            { align: 'center' }
+          );
+        } else {
+          doc.setFont(coverPdfFont, 'bold');
+          doc.setFontSize(scaledPillPt);
+          doc.text(
+            badgeText,
+            pageW / 2 + tBadge.dx,
+            pillY + pillH / 2 + scaledPillPt * ptToMm * 0.34,
+            { align: 'center' }
+          );
         }
-        yCur += pillH + 6;
+        baseY += marginPillY * 2 + basePillH;
       }
 
+      // 6. Optional Student / Group Metadata Strip
       if (cover.show_student_meta) {
         doc.setTextColor(51, 65, 85);
         doc.setFont(coverPdfFont, 'normal');
-        doc.setFontSize(Math.round(9.5 * tMeta.scale));
-        doc.text(
+        const metaPt = 10 * tMeta.scale;
+        doc.setFontSize(metaPt);
+        const metaTxt =
           scopedStudentOnly && st
             ? `Murid Dampingan: ${st.nama_lengkap} (${st.kelas})`
-            : `Jumlah Murid Dampingan: ${sheetStudents.length} Murid Aktif`,
-          pageW / 2 + tMeta.dx,
-          yCur + 5 + tMeta.dy,
-          { align: 'center' }
-        );
+            : `Jumlah Murid Dampingan: ${sheetStudents.length} Murid Aktif`;
+        const boxW = Math.min(maxContentW, doc.getTextWidth(metaTxt) + 14 * tMeta.scale);
+        const boxH = 8.5 * tMeta.scale;
+        const boxX = (pageW - boxW) / 2 + tMeta.dx;
+        const boxY = baseY + 2 + tMeta.dy;
+        doc.setFillColor(248, 250, 252);
+        doc.setDrawColor(226, 232, 240);
+        doc.setLineWidth(0.3);
+        doc.roundedRect(boxX, boxY, boxW, boxH, 2.5, 2.5, 'FD');
+        doc.text(metaTxt, pageW / 2 + tMeta.dx, boxY + boxH / 2 + metaPt * ptToMm * 0.34, {
+          align: 'center',
+        });
       }
 
-      // Bottom Institution Lines
+      // 7. Bottom Institution Lines (pre-measured wrapped lines so footer anchors cleanly at bottom)
       doc.setTextColor(tr, tg, tb);
-      const totalFooterH = footerLines.length * 4.8 * tFooter.scale;
-      let fy = pageH - (isLandscape ? 14 : 18) - totalFooterH + tFooter.dy;
-      const footerPct = Math.min(96, Math.max(30, cover.footer_width ?? 86)) / 100;
-      const footerMaxW = Math.min(pageW - 24, pageW * footerPct);
-      footerLines.forEach((line, idx) => {
+      const footerPct =
+        Math.min(
+          96,
+          Math.max(30, Math.round((cover.footer_width ?? 86) * (isLandscape ? 0.92 : 1)))
+        ) / 100;
+      const footerMaxW = Math.min(pageW - 20, maxContentW * footerPct * tFooter.scale);
+      const preparedFooter = footerLines.map((line, idx) => {
         const isBold = idx < 3;
         const fPt =
           idx === 2
-            ? Math.round((cover.footer_size + 1.2) * scale * tFooter.scale)
+            ? Math.round((cover.footer_size + 1.5) * scale) * tFooter.scale
             : isBold
-              ? Math.round(cover.footer_size * scale * tFooter.scale)
-              : Math.max(7.5, Math.round((cover.footer_size - 2.3) * scale * tFooter.scale));
+              ? Math.round(cover.footer_size * scale) * tFooter.scale
+              : Math.max(7.5, Math.round((cover.footer_size - 2.3) * scale)) * tFooter.scale;
         doc.setFont(coverPdfFont, isBold ? 'bold' : 'normal');
         doc.setFontSize(fPt);
-        doc.text(line, pageW / 2 + tFooter.dx, fy, { align: 'center', maxWidth: footerMaxW });
-        fy += (isBold ? 4.8 : 4.2) * tFooter.scale;
+        const wrapped = doc.splitTextToSize(line, footerMaxW) as string[];
+        const lineStepMm = fPt * ptToMm * 1.35;
+        return {
+          isBold,
+          fPt,
+          wrapped: wrapped.length > 0 ? wrapped : [line],
+          lineStepMm,
+          extraTopMm: idx === 3 ? 0.9 * tFooter.scale : 0,
+        };
+      });
+      const totalFooterH = preparedFooter.reduce(
+        (sum, item) => sum + item.extraTopMm + item.wrapped.length * item.lineStepMm,
+        0
+      );
+      const footerBottomY = pageH - (isLandscape ? 15 : 19) + tFooter.dy;
+      let fy = footerBottomY - totalFooterH;
+      preparedFooter.forEach((item) => {
+        fy += item.extraTopMm;
+        doc.setFont(coverPdfFont, item.isBold ? 'bold' : 'normal');
+        doc.setFontSize(item.fPt);
+        item.wrapped.forEach((subLine) => {
+          doc.text(subLine, pageW / 2 + tFooter.dx, fy + item.fPt * ptToMm * 0.85, {
+            align: 'center',
+          });
+          fy += item.lineStepMm;
+        });
       });
       return;
     }
@@ -2600,15 +2807,28 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
 
       drawSectionTitle('IV. Ruang Lingkup Tugas');
       drawSopParagraph(sop.ruangLingkupIntro, 20, maxTextW - 5);
+      const mSopRuang = buildPdfTableMetrics(ctx.config, 'sop_ruang_lingkup', pageW - 35, 2);
       autoTable(doc, {
         startY: y,
-        margin: { left: 20, right: 15 },
+        margin: {
+          left: 20 + mSopRuang.sideExtraMargin,
+          right: 15 + mSopRuang.sideExtraMargin,
+        },
         theme: 'grid',
         head: [['Kategori', 'Penjelasan Singkat']],
         body: sop.ruangLingkupTable,
-        styles: { ...gridBaseStyles, fontSize: 8.4, cellPadding: 1.5, lineColor: [15, 23, 42] },
+        styles: {
+          ...gridBaseStyles,
+          fontSize: mSopRuang.fontSize,
+          cellPadding: mSopRuang.cellPaddingMm,
+          ...(mSopRuang.minCellHeightMm ? { minCellHeight: mSopRuang.minCellHeightMm } : {}),
+          lineColor: [15, 23, 42],
+        },
         headStyles: { ...gridHeadStyles, fillColor: [226, 232, 240] },
-        columnStyles: { 0: { cellWidth: 46, fontStyle: 'bold' } },
+        columnStyles: {
+          0: { cellWidth: mSopRuang.colWidthsMm[0], fontStyle: 'bold' },
+          1: { cellWidth: mSopRuang.colWidthsMm[1] },
+        },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 3.5;
 
@@ -2637,18 +2857,29 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       sop.penunjukanItems.forEach((item) => drawSopBullet('•', [{ text: item }], 25, 30));
 
       drawSopParagraph('2. Pelaksanaan Tugas', 20, maxTextW - 5, true);
+      const mSopPros = buildPdfTableMetrics(ctx.config, 'sop_prosedur', pageW - 35, 4);
       autoTable(doc, {
         startY: y,
-        margin: { left: 20, right: 15 },
+        margin: {
+          left: 20 + mSopPros.sideExtraMargin,
+          right: 15 + mSopPros.sideExtraMargin,
+        },
         theme: 'grid',
         head: [['No', 'Kegiatan', 'Penjelasan', 'Waktu Pelaksanaan']],
         body: sop.prosedurTable,
-        styles: { ...gridBaseStyles, fontSize: 8.4, cellPadding: 1.5, lineColor: [15, 23, 42] },
+        styles: {
+          ...gridBaseStyles,
+          fontSize: mSopPros.fontSize,
+          cellPadding: mSopPros.cellPaddingMm,
+          ...(mSopPros.minCellHeightMm ? { minCellHeight: mSopPros.minCellHeightMm } : {}),
+          lineColor: [15, 23, 42],
+        },
         headStyles: { ...gridHeadStyles, fillColor: [226, 232, 240] },
         columnStyles: {
-          0: { cellWidth: 10, halign: 'center' },
-          1: { cellWidth: 50 },
-          3: { cellWidth: 36 },
+          0: { cellWidth: mSopPros.colWidthsMm[0], halign: 'center' },
+          1: { cellWidth: mSopPros.colWidthsMm[1] },
+          2: { cellWidth: mSopPros.colWidthsMm[2] },
+          3: { cellWidth: mSopPros.colWidthsMm[3] },
         },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
@@ -2698,23 +2929,28 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
         return [label, ':', { content: val, colSpan: 2 }];
       });
 
+      const mLampAId = buildPdfTableMetrics(ctx.config, 'lampiran_a_identitas', pageW - 30, 4);
       autoTable(doc, {
         startY: y,
-        margin: { left: 15, right: 15 },
+        margin: {
+          left: 15 + mLampAId.sideExtraMargin,
+          right: 15 + mLampAId.sideExtraMargin,
+        },
         theme: 'grid',
         body: bodyRows,
         styles: {
           ...gridBaseStyles,
-          fontSize: 8.3,
-          cellPadding: 1.4,
+          fontSize: mLampAId.fontSize,
+          cellPadding: mLampAId.cellPaddingMm,
+          ...(mLampAId.minCellHeightMm ? { minCellHeight: mLampAId.minCellHeightMm } : {}),
           lineColor: [15, 23, 42],
           lineWidth: 0.25,
         },
         columnStyles: {
-          0: { cellWidth: 44 },
-          1: { cellWidth: 5, halign: 'center' },
-          2: { cellWidth: 'auto' },
-          3: { cellWidth: 34 },
+          0: { cellWidth: mLampAId.colWidthsMm[0] },
+          1: { cellWidth: mLampAId.colWidthsMm[1], halign: 'center' },
+          2: { cellWidth: mLampAId.colWidthsMm[2] },
+          3: { cellWidth: mLampAId.colWidthsMm[3] },
         },
         didDrawCell: (hookData) => {
           if (
@@ -2785,27 +3021,42 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
 
       const planChoicesText = 'Kuliah/Bekerja/Gap-year (lingkari yang sesuai)';
 
+      const mLampALangkah = buildPdfTableMetrics(ctx.config, 'lampiran_a_langkah', pageW - 30, 1);
       autoTable(doc, {
         startY: y,
-        margin: { left: 15, right: 15 },
+        margin: {
+          left: 15 + mLampALangkah.sideExtraMargin,
+          right: 15 + mLampALangkah.sideExtraMargin,
+        },
         theme: 'grid',
         body: [
-          [{ content: dataA.langkahPencapaian || ' ', styles: { minCellHeight: 15 } }],
+          [
+            {
+              content: dataA.langkahPencapaian || ' ',
+              styles: { minCellHeight: Math.max(15, mLampALangkah.minCellHeightMm ?? 0) },
+            },
+          ],
           [planChoicesText],
           [`Jika kuliah, program studi yang akan dipilih: ${dataA.prodiPilihan}`],
           [
             {
               content: `Catatan Khusus Siswa:\n${dataA.catatanKhusus}`,
-              styles: { minCellHeight: 15 },
+              styles: { minCellHeight: Math.max(15, mLampALangkah.minCellHeightMm ?? 0) },
             },
           ],
         ],
         styles: {
           ...gridBaseStyles,
-          fontSize: 8.3,
-          cellPadding: 1.7,
+          fontSize: mLampALangkah.fontSize,
+          cellPadding: mLampALangkah.cellPaddingMm,
+          ...(mLampALangkah.minCellHeightMm
+            ? { minCellHeight: mLampALangkah.minCellHeightMm }
+            : {}),
           lineColor: [15, 23, 42],
           lineWidth: 0.25,
+        },
+        columnStyles: {
+          0: { cellWidth: mLampALangkah.colWidthsMm[0] },
         },
         didDrawCell: (hookData) => {
           if (
@@ -2817,9 +3068,9 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
             const target = dataA.rencanaLulus;
             const pos = planChoicesText.indexOf(target);
             if (pos >= 0) {
-              const padLeft = 1.7;
+              const padLeft = mLampALangkah.cellPaddingMm;
               doc.setFont(pdfFont, 'normal');
-              doc.setFontSize(8.3);
+              doc.setFontSize(mLampALangkah.fontSize);
               const prefix = planChoicesText.slice(0, pos);
               const prefixW = doc.getTextWidth(prefix);
               const targetW = doc.getTextWidth(target);
@@ -2926,9 +3177,26 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
             return rangeLbl ? `${baseLbl}\n${rangeLbl}` : baseLbl;
           }),
         ];
+        const mLampBRekap = buildPdfTableMetrics(
+          ctx.config,
+          'lampiran_b_rekap',
+          pageW - 30,
+          rekapHeads.length
+        );
+        const rekapColStyles: Record<number, { cellWidth: number; halign?: 'center'; fontStyle?: 'bold' }> = {};
+        mLampBRekap.colWidthsMm.forEach((cw, ci) => {
+          rekapColStyles[ci] = {
+            cellWidth: cw,
+            ...(ci === 0 ? { halign: 'center' } : {}),
+            ...(ci === 1 ? { fontStyle: 'bold' } : {}),
+          };
+        });
         autoTable(doc, {
           startY: y,
-          margin: { left: 15, right: 15 },
+          margin: {
+            left: 15 + mLampBRekap.sideExtraMargin,
+            right: 15 + mLampBRekap.sideExtraMargin,
+          },
           theme: 'grid',
           head: [rekapHeads],
           body: aspectRows.map((r) => [
@@ -2938,18 +3206,24 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
               (p) => getSnapshotForPeriode(st.perkembangan, p.value)[r.key] || '-'
             ),
           ]),
-          styles: { ...gridBaseStyles, fontSize: 7.8, cellPadding: 2 },
-          headStyles: gridHeadStyles,
-          columnStyles: {
-            0: { cellWidth: 9, halign: 'center' },
-            1: { cellWidth: 28, fontStyle: 'bold' },
+          styles: {
+            ...gridBaseStyles,
+            fontSize: mLampBRekap.fontSize,
+            cellPadding: mLampBRekap.cellPaddingMm,
+            ...(mLampBRekap.minCellHeightMm ? { minCellHeight: mLampBRekap.minCellHeightMm } : {}),
           },
+          headStyles: gridHeadStyles,
+          columnStyles: rekapColStyles,
         });
       } else {
         const snap = getSnapshotForPeriode(st.perkembangan, effectiveSinglePeriode);
+        const mLampBSingle = buildPdfTableMetrics(ctx.config, 'lampiran_b_single', pageW - 30, 3);
         autoTable(doc, {
           startY: y,
-          margin: { left: 15, right: 15 },
+          margin: {
+            left: 15 + mLampBSingle.sideExtraMargin,
+            right: 15 + mLampBSingle.sideExtraMargin,
+          },
           theme: 'grid',
           head: [
             [
@@ -2959,11 +3233,17 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
             ],
           ],
           body: aspectRows.map((r) => [r.no, r.label, snap[r.key] || '-']),
-          styles: { ...gridBaseStyles, fontSize: 9.2, cellPadding: 2.8 },
+          styles: {
+            ...gridBaseStyles,
+            fontSize: mLampBSingle.fontSize,
+            cellPadding: mLampBSingle.cellPaddingMm,
+            ...(mLampBSingle.minCellHeightMm ? { minCellHeight: mLampBSingle.minCellHeightMm } : {}),
+          },
           headStyles: gridHeadStyles,
           columnStyles: {
-            0: { cellWidth: 10, halign: 'center' },
-            1: { cellWidth: 44, fontStyle: 'bold' },
+            0: { cellWidth: mLampBSingle.colWidthsMm[0], halign: 'center' },
+            1: { cellWidth: mLampBSingle.colWidthsMm[1], fontStyle: 'bold' },
+            2: { cellWidth: mLampBSingle.colWidthsMm[2] },
           },
         });
       }
@@ -2993,9 +3273,13 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       );
       y += 6;
 
+      const mLampC = buildPdfTableMetrics(ctx.config, 'lampiran_c_rekap', pageW - 30, 6);
       autoTable(doc, {
         startY: y,
-        margin: { left: 15, right: 15 },
+        margin: {
+          left: 15 + mLampC.sideExtraMargin,
+          right: 15 + mLampC.sideExtraMargin,
+        },
         theme: 'grid',
         head: [['No', 'Tanggal / Sesi', 'Murid & Bidang', 'Topik & Uraian', 'Tindak Lanjut', 'Foto']],
         body:
@@ -3014,13 +3298,20 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
                 ];
               })
             : [['-', '-', '-', 'Belum ada catatan pertemuan perwalian.', '-', '-']],
-        styles: { ...gridBaseStyles, fontSize: 8.3, cellPadding: 2, minCellHeight: 14 },
+        styles: {
+          ...gridBaseStyles,
+          fontSize: mLampC.fontSize,
+          cellPadding: mLampC.cellPaddingMm,
+          minCellHeight: Math.max(14, mLampC.minCellHeightMm ?? 0),
+        },
         headStyles: gridHeadStyles,
         columnStyles: {
-          0: { cellWidth: 9, halign: 'center' },
-          1: { cellWidth: 24 },
-          2: { cellWidth: 32 },
-          5: { cellWidth: 18, halign: 'center' },
+          0: { cellWidth: mLampC.colWidthsMm[0], halign: 'center' },
+          1: { cellWidth: mLampC.colWidthsMm[1] },
+          2: { cellWidth: mLampC.colWidthsMm[2] },
+          3: { cellWidth: mLampC.colWidthsMm[3] },
+          4: { cellWidth: mLampC.colWidthsMm[4] },
+          5: { cellWidth: mLampC.colWidthsMm[5], halign: 'center' },
         },
         didParseCell: (data) => {
           if (data.section === 'body' && data.column.index === 3 && sheetLogs[data.row.index]) {
@@ -3031,13 +3322,13 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
           if (data.section === 'body' && data.column.index === 3) {
             const rowLog = sheetLogs[data.row.index];
             if (rowLog) {
-              const pad = 2;
+              const pad = mLampC.cellPaddingMm;
               const innerW = Math.max(20, data.cell.width - pad * 2);
-              const lineH = 3.6;
-              let ty = data.cell.y + pad + 2.6;
+              const lineH = Math.max(3.0, mLampC.fontSize * 0.43);
+              let ty = data.cell.y + pad + mLampC.fontSize * 0.31;
               doc.setTextColor(15, 23, 42);
               doc.setFont(pdfFont, 'bold');
-              doc.setFontSize(8.3);
+              doc.setFontSize(mLampC.fontSize);
               const topicLines = doc.splitTextToSize(rowLog.topik || '', innerW) as string[];
               topicLines.forEach((tl) => {
                 doc.text(tl, data.cell.x + pad, ty);
@@ -3105,14 +3396,26 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       );
       y += 6;
 
+      const mLampD = buildPdfTableMetrics(
+        ctx.config,
+        'lampiran_d_hadir',
+        pageW - 30,
+        4 + sessCount
+      );
       const sessionColStyles: Record<number, { cellWidth: number; halign: 'center' }> = {};
       for (let i = 0; i < sessCount; i++) {
-        sessionColStyles[3 + i] = { cellWidth: 8, halign: 'center' };
+        sessionColStyles[3 + i] = {
+          cellWidth: mLampD.colWidthsMm[3 + i],
+          halign: 'center',
+        };
       }
 
       autoTable(doc, {
         startY: y,
-        margin: { left: 15, right: 15 },
+        margin: {
+          left: 15 + mLampD.sideExtraMargin,
+          right: 15 + mLampD.sideExtraMargin,
+        },
         theme: 'grid',
         head: [
           [
@@ -3133,13 +3436,23 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
             `${calcAttendancePct(sliced)}%`,
           ];
         }),
-        styles: { ...gridBaseStyles, fontSize: 8.5, cellPadding: 2 },
+        styles: {
+          ...gridBaseStyles,
+          fontSize: mLampD.fontSize,
+          cellPadding: mLampD.cellPaddingMm,
+          ...(mLampD.minCellHeightMm ? { minCellHeight: mLampD.minCellHeightMm } : {}),
+        },
         headStyles: { ...gridHeadStyles, halign: 'center' },
         columnStyles: {
-          0: { cellWidth: 10, halign: 'center' },
-          2: { cellWidth: 22 },
+          0: { cellWidth: mLampD.colWidthsMm[0], halign: 'center' },
+          1: { cellWidth: mLampD.colWidthsMm[1] },
+          2: { cellWidth: mLampD.colWidthsMm[2] },
           ...sessionColStyles,
-          [3 + sessCount]: { cellWidth: 14, halign: 'center', fontStyle: 'bold' },
+          [3 + sessCount]: {
+            cellWidth: mLampD.colWidthsMm[3 + sessCount],
+            halign: 'center',
+            fontStyle: 'bold',
+          },
         },
         didDrawCell: (data) => {
           if (
@@ -3272,9 +3585,13 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       );
       y += 2.5;
 
+      const mLampE = buildPdfTableMetrics(ctx.config, 'lampiran_e_bk', pageW - 30, 2);
       autoTable(doc, {
         startY: y,
-        margin: { left: 15, right: 15 },
+        margin: {
+          left: 15 + mLampE.sideExtraMargin,
+          right: 15 + mLampE.sideExtraMargin,
+        },
         theme: 'grid',
         body: [
           [
@@ -3302,8 +3619,16 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
             `Harapan: ${st.bk_detail?.f_harapan_layanan_bk || '-'} · Topik Konseling: ${st.bk_detail?.f_topik_konseling_diinginkan || '-'} · Kesediaan Ortu: ${st.bk_detail?.f_kesediaan_orang_tua || '-'}`,
           ],
         ],
-        styles: { ...gridBaseStyles, fontSize: 8.5, cellPadding: 2.2 },
-        columnStyles: { 0: { fontStyle: 'bold', cellWidth: 55, fillColor: [248, 250, 252] } },
+        styles: {
+          ...gridBaseStyles,
+          fontSize: mLampE.fontSize,
+          cellPadding: mLampE.cellPaddingMm,
+          ...(mLampE.minCellHeightMm ? { minCellHeight: mLampE.minCellHeightMm } : {}),
+        },
+        columnStyles: {
+          0: { fontStyle: 'bold', cellWidth: mLampE.colWidthsMm[0], fillColor: [248, 250, 252] },
+          1: { cellWidth: mLampE.colWidthsMm[1] },
+        },
       });
       y = ((doc as unknown as { lastAutoTable?: { finalY: number } }).lastAutoTable?.finalY ?? y) + 4;
       renderSignaturePdf(doc, ctx.config, ori, y, pageW, pageH, ctx.currentUser, imageMap);
@@ -3585,7 +3910,8 @@ function buildSignatureWordNodes(
 function makeWordTable(
   headers: string[],
   rows: string[][],
-  fontName?: string
+  fontName?: string,
+  tableStyle?: Required<TableStyleConfig>
 ): Table {
   const cellBorder = { style: BorderStyle.SINGLE, size: 6, color: '334155' };
   const tableBorders = {
@@ -3596,20 +3922,34 @@ function makeWordTable(
     insideHorizontal: cellBorder,
     insideVertical: cellBorder,
   };
-  const cellMargins = { top: 80, bottom: 80, left: 110, right: 110 };
+  const padY = tableStyle ? Math.round(tableStyle.cellPadPx * 15) : 80;
+  const padX = tableStyle ? Math.round(Math.max(4, tableStyle.cellPadPx * 1.25) * 15) : 110;
+  const cellMargins = { top: padY, bottom: padY, left: padX, right: padX };
+  const fontHalfPt = tableStyle ? Math.round(tableStyle.fontSizePt * 2) : 18;
+  const subHalfPt = Math.max(12, fontHalfPt - 3);
+  const rowHeight =
+    tableStyle && tableStyle.minRowHeightPx > 0
+      ? { value: Math.round(tableStyle.minRowHeightPx * 15), rule: HeightRule.ATLEAST }
+      : undefined;
+  const getColWidth = (ci: number) =>
+    tableStyle && tableStyle.colWidths[ci]
+      ? { size: tableStyle.colWidths[ci], type: WidthType.PERCENTAGE }
+      : undefined;
 
   return new Table({
-    width: { size: 100, type: WidthType.PERCENTAGE },
+    width: { size: tableStyle?.widthPct ?? 100, type: WidthType.PERCENTAGE },
+    alignment: AlignmentType.CENTER,
     borders: tableBorders,
     rows: [
       new TableRow({
         tableHeader: true,
         cantSplit: true,
-        children: headers.map((h) => {
+        children: headers.map((h, hi) => {
           const lines = (h || '').split('\n');
           return new TableCell({
             shading: { fill: 'F1F5F9' },
             margins: cellMargins,
+            width: getColWidth(hi),
             children: lines.map(
               (lineTxt, li) =>
                 new Paragraph({
@@ -3619,7 +3959,7 @@ function makeWordTable(
                       text: lineTxt,
                       font: fontName,
                       bold: li === 0,
-                      size: li === 0 ? 18 : 15,
+                      size: li === 0 ? fontHalfPt : subHalfPt,
                       color: li === 0 ? undefined : '475569',
                     }),
                   ],
@@ -3632,13 +3972,15 @@ function makeWordTable(
         (r) =>
           new TableRow({
             cantSplit: true,
+            height: rowHeight,
             children: r.map(
-              (cell) =>
+              (cell, ci) =>
                 new TableCell({
                   margins: cellMargins,
+                  width: getColWidth(ci),
                   children: [
                     new Paragraph({
-                      children: [new TextRun({ text: cell || '-', font: fontName, size: 18 })],
+                      children: [new TextRun({ text: cell || '-', font: fontName, size: fontHalfPt })],
                     }),
                   ],
                 })
@@ -3647,6 +3989,198 @@ function makeWordTable(
       ),
     ],
   });
+}
+
+function makeCanvasAsset(
+  wPx: number,
+  hPx: number,
+  draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void
+): ExportImageAsset | null {
+  if (typeof document === 'undefined') return null;
+  try {
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(2, Math.round(wPx));
+    canvas.height = Math.max(2, Math.round(hPx));
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    draw(ctx, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL('image/png');
+    return {
+      dataUrl,
+      bytes: dataUrlToUint8Array(dataUrl),
+      width: canvas.width,
+      height: canvas.height,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function makeWordLeftOrnamentAsset(accentColor: string, secondaryColor: string): ExportImageAsset | null {
+  return makeCanvasAsset(520, 520, (ctx) => {
+    ctx.scale(2, 2);
+    ctx.fillStyle = accentColor;
+    ctx.beginPath();
+    ctx.moveTo(0, 38);
+    ctx.bezierCurveTo(122, 40, 198, 130, 198, 260);
+    ctx.lineTo(0, 260);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.strokeStyle = secondaryColor;
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(0, 70);
+    ctx.bezierCurveTo(102, 72, 174, 146, 174, 260);
+    ctx.stroke();
+
+    ctx.strokeStyle = secondaryColor;
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = 'round';
+    ctx.setLineDash([10, 10]);
+    ctx.beginPath();
+    ctx.moveTo(0, 42);
+    ctx.bezierCurveTo(138, 46, 218, 134, 218, 260);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = accentColor;
+    ctx.beginPath();
+    ctx.arc(198, 182, 14, 0, Math.PI * 2);
+    ctx.fill();
+  });
+}
+
+function makeWordRightOrnamentAsset(accentColor: string): ExportImageAsset | null {
+  return makeCanvasAsset(680, 300, (ctx) => {
+    ctx.scale(2, 2);
+    ctx.strokeStyle = accentColor;
+    ctx.lineWidth = 4;
+    ctx.lineJoin = 'miter';
+    ctx.beginPath();
+    ctx.moveTo(45, 150);
+    ctx.lineTo(150, 56);
+    ctx.lineTo(226, 56);
+    ctx.lineTo(290, 0);
+    ctx.stroke();
+
+    ctx.lineWidth = 2.8;
+    ctx.beginPath();
+    ctx.moveTo(120, 150);
+    ctx.lineTo(185, 92);
+    ctx.lineTo(252, 92);
+    ctx.lineTo(340, 14);
+    ctx.stroke();
+
+    ctx.fillStyle = accentColor;
+    ctx.beginPath();
+    ctx.moveTo(296, 0);
+    ctx.lineTo(318, 0);
+    ctx.lineTo(266, 46);
+    ctx.lineTo(244, 46);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.globalAlpha = 0.88;
+    ctx.beginPath();
+    ctx.moveTo(272, 150);
+    ctx.lineTo(340, 88);
+    ctx.lineTo(340, 104);
+    ctx.lineTo(289, 150);
+    ctx.closePath();
+    ctx.fill();
+    ctx.globalAlpha = 1;
+  });
+}
+
+function makeWordRoundedDividerAsset(
+  accentColor: string,
+  widthPx: number,
+  heightPx: number
+): ExportImageAsset | null {
+  const scale = 3;
+  return makeCanvasAsset(widthPx * scale, heightPx * scale, (ctx, w, h) => {
+    const r = h / 2;
+    ctx.fillStyle = accentColor;
+    ctx.beginPath();
+    ctx.moveTo(r, 0);
+    ctx.lineTo(w - r, 0);
+    ctx.arcTo(w, 0, w, r, r);
+    ctx.arcTo(w, h, w - r, h, r);
+    ctx.lineTo(r, h);
+    ctx.arcTo(0, h, 0, r, r);
+    ctx.arcTo(0, 0, r, 0, r);
+    ctx.closePath();
+    ctx.fill();
+  });
+}
+
+function makeWordPillBadgeAsset(opts: {
+  bgColor: string;
+  textColor: string;
+  mainText: string;
+  subText?: string;
+  minWidthPx: number;
+  maxWidthPx: number;
+  mainPt: number;
+  subPt: number;
+  fontFamily: string;
+}): { asset: ExportImageAsset; dispW: number; dispH: number } | null {
+  if (typeof document === 'undefined') return null;
+  try {
+    const probe = document.createElement('canvas').getContext('2d');
+    if (!probe) return null;
+    const mainPx = opts.mainPt * (96 / 72);
+    const subPx = opts.subPt * (96 / 72);
+    const hasSub = Boolean(opts.subText?.trim());
+    probe.font = `700 ${mainPx}px "${opts.fontFamily}", Arial, sans-serif`;
+    const mainW = probe.measureText(opts.mainText).width;
+    let subW = 0;
+    if (hasSub) {
+      probe.font = `600 ${subPx}px "${opts.fontFamily}", Arial, sans-serif`;
+      subW = probe.measureText(opts.subText!.trim()).width;
+    }
+    const dispW = Math.min(
+      opts.maxWidthPx,
+      Math.max(opts.minWidthPx, Math.ceil(Math.max(mainW, subW) + 84))
+    );
+    const dispH = Math.ceil(hasSub ? mainPx * 1.35 + subPx * 1.3 + 26 : mainPx * 1.35 + 24);
+    const dpr = 3;
+    const asset = makeCanvasAsset(dispW * dpr, dispH * dpr, (ctx) => {
+      ctx.scale(dpr, dpr);
+      const r = dispH / 2;
+      ctx.fillStyle = opts.bgColor;
+      ctx.beginPath();
+      ctx.moveTo(r, 0);
+      ctx.lineTo(dispW - r, 0);
+      ctx.arcTo(dispW, 0, dispW, r, r);
+      ctx.arcTo(dispW, dispH, dispW - r, dispH, r);
+      ctx.lineTo(r, dispH);
+      ctx.arcTo(0, dispH, 0, r, r);
+      ctx.arcTo(0, 0, r, 0, r);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = opts.textColor;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      if (hasSub) {
+        const totalTxtH = mainPx * 1.2 + subPx * 1.15;
+        const topY = (dispH - totalTxtH) / 2;
+        ctx.font = `700 ${mainPx}px "${opts.fontFamily}", Arial, sans-serif`;
+        ctx.fillText(opts.mainText, dispW / 2, topY + mainPx * 0.6, dispW - 44);
+        ctx.font = `600 ${subPx}px "${opts.fontFamily}", Arial, sans-serif`;
+        ctx.fillText(opts.subText!.trim(), dispW / 2, topY + mainPx * 1.2 + subPx * 0.58, dispW - 44);
+      } else {
+        ctx.font = `700 ${mainPx}px "${opts.fontFamily}", Arial, sans-serif`;
+        ctx.fillText(opts.mainText, dispW / 2, dispH / 2 + 1, dispW - 44);
+      }
+    });
+    if (!asset) return null;
+    return { asset, dispW, dispH };
+  } catch {
+    return null;
+  }
 }
 
 export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
@@ -3691,7 +4225,18 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
       const rightLogo = getPreloadedImage(imageMap, ctx.config.logo_kanan);
       const showLeft = cover.show_logos && cover.logo_layout !== 'right_only' && Boolean(leftLogo);
       const showRight = cover.show_logos && cover.logo_layout !== 'left_only' && Boolean(rightLogo);
-      const logoSizePx = Math.min(132, Math.max(48, cover.logo_size));
+      const scale = isLandscape ? 0.76 : 1;
+      const tLogos = getCoverElPdfTransform(cover.elements, 'logos');
+      const tTitle = getCoverElPdfTransform(cover.elements, 'title');
+      const tDivider = getCoverElPdfTransform(cover.elements, 'divider');
+      const tSub = getCoverElPdfTransform(cover.elements, 'subtitle');
+      const tBadge = getCoverElPdfTransform(cover.elements, 'badge');
+      const tFooter = getCoverElPdfTransform(cover.elements, 'footer');
+      const tOrnLeft = getCoverElPdfTransform(cover.elements, 'ornament_left');
+      const tOrnRight = getCoverElPdfTransform(cover.elements, 'ornament_right');
+
+      const baseLogoPx = Math.min(isLandscape ? 88 : 180, Math.max(36, cover.logo_size));
+      const logoSizePx = Math.min(200, Math.max(32, Math.round(baseLogoPx * tLogos.scale)));
       const noBorder = { style: BorderStyle.NONE, size: 0, color: 'FFFFFF' };
       const noCellBorders = { top: noBorder, bottom: noBorder, left: noBorder, right: noBorder };
       const titleHex = (cover.title_color || '#0f172a').replace('#', '');
@@ -3699,11 +4244,20 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
       const pillBgHex = (cover.badge_bg_color || '#dfc7f7').replace('#', '');
       const pillTextHex = (cover.badge_text_color || '#0f172a').replace('#', '');
 
+      const pageW_mm = isLandscape ? 330 : 215;
+      const pageH_mm = isLandscape ? 215 : 330;
+      const pxToMm = 25.4 / 96;
+      const ptToMm = 25.4 / 72;
+
       const buildCoverLogoBlock = (): (Paragraph | Table)[] => {
         if (showLeft && showRight && leftLogo && rightLogo) {
+          const gapPx = Math.max(8, Math.round(cover.logo_gap * tLogos.scale));
+          const pairW = logoSizePx * 2 + gapPx;
+          const bodyWidthPx = (pageW_mm - 30) / pxToMm;
+          const tblPct = Math.min(82, Math.max(24, Math.round((pairW / bodyWidthPx) * 100)));
           return [
             new Table({
-              width: { size: 42, type: WidthType.PERCENTAGE },
+              width: { size: tblPct, type: WidthType.PERCENTAGE },
               alignment: AlignmentType.CENTER,
               borders: {
                 ...noCellBorders,
@@ -3715,18 +4269,22 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                   children: [
                     new TableCell({
                       borders: noCellBorders,
+                      margins: { top: 0, bottom: 0, left: 0, right: Math.round((gapPx / 2) * 15) },
                       children: [
                         new Paragraph({
                           alignment: AlignmentType.CENTER,
+                          spacing: { before: 0, after: 0 },
                           children: [makeWordImageRun(leftLogo, logoSizePx, logoSizePx)],
                         }),
                       ],
                     }),
                     new TableCell({
                       borders: noCellBorders,
+                      margins: { top: 0, bottom: 0, left: Math.round((gapPx / 2) * 15), right: 0 },
                       children: [
                         new Paragraph({
                           alignment: AlignmentType.CENTER,
+                          spacing: { before: 0, after: 0 },
                           children: [makeWordImageRun(rightLogo, logoSizePx, logoSizePx)],
                         }),
                       ],
@@ -3735,7 +4293,7 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                 }),
               ],
             }),
-            new Paragraph({ spacing: { after: 320 }, children: [] }),
+            new Paragraph({ spacing: { before: 0, after: isLandscape ? 160 : 320 }, children: [] }),
           ];
         }
         if ((showLeft && leftLogo) || (showRight && rightLogo)) {
@@ -3743,17 +4301,18 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           return [
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { before: 280, after: 320 },
+              spacing: { before: 80, after: isLandscape ? 180 : 320 },
               children: [makeWordImageRun(single, logoSizePx, logoSizePx)],
             }),
           ];
         }
-        return [new Paragraph({ spacing: { before: 360 }, children: [] })];
+        return [new Paragraph({ spacing: { before: 180, after: 120 }, children: [] })];
       };
 
       if (cover.style === 'classic_formal') {
-        const topSpacerTwip = Math.round(Math.max(120, cover.top_padding_mm * 20));
-        children.push(new Paragraph({ spacing: { before: topSpacerTwip }, children: [] }));
+        const topPadMm = isLandscape ? 10 : cover.top_padding_mm;
+        const topSpacerTwip = convertMillimetersToTwip(topPadMm);
+        children.push(new Paragraph({ spacing: { before: topSpacerTwip, after: 0 }, children: [] }));
         if (cover.subtitle_line1) {
           children.push(
             new Paragraph({
@@ -3852,177 +4411,302 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           );
         });
       } else {
+        // Modern Ornamental Word Cover
+        const topPadMm = isLandscape ? Math.min(12, cover.top_padding_mm) : cover.top_padding_mm;
+        const floatingRuns: ImageRun[] = [];
+        if (cover.show_decorations) {
+          const leftAsset = makeWordLeftOrnamentAsset(cover.accent_color, cover.secondary_color);
+          if (leftAsset) {
+            const boxLMm = (isLandscape ? 48 : 64) * tOrnLeft.scale;
+            const boxLPx = Math.round(boxLMm / pxToMm);
+            floatingRuns.push(
+              new ImageRun({
+                type: 'png',
+                data: leftAsset.bytes,
+                transformation: { width: boxLPx, height: boxLPx },
+                floating: {
+                  horizontalPosition: {
+                    relative: HorizontalPositionRelativeFrom.PAGE,
+                    offset: Math.round(tOrnLeft.dx * 36000),
+                  },
+                  verticalPosition: {
+                    relative: VerticalPositionRelativeFrom.PAGE,
+                    offset: Math.round((pageH_mm - boxLMm + tOrnLeft.dy) * 36000),
+                  },
+                  wrap: { type: TextWrappingType.NONE },
+                  behindDocument: true,
+                  allowOverlap: true,
+                },
+              })
+            );
+          }
+          const rightAsset = makeWordRightOrnamentAsset(cover.accent_color);
+          if (rightAsset) {
+            const boxRWMm = (isLandscape ? 64 : 86) * tOrnRight.scale;
+            const boxRHMm = (isLandscape ? 28 : 38) * tOrnRight.scale;
+            floatingRuns.push(
+              new ImageRun({
+                type: 'png',
+                data: rightAsset.bytes,
+                transformation: {
+                  width: Math.round(boxRWMm / pxToMm),
+                  height: Math.round(boxRHMm / pxToMm),
+                },
+                floating: {
+                  horizontalPosition: {
+                    relative: HorizontalPositionRelativeFrom.PAGE,
+                    offset: Math.round((pageW_mm - boxRWMm + tOrnRight.dx) * 36000),
+                  },
+                  verticalPosition: {
+                    relative: VerticalPositionRelativeFrom.PAGE,
+                    offset: Math.round((pageH_mm - boxRHMm + tOrnRight.dy) * 36000),
+                  },
+                  wrap: { type: TextWrappingType.NONE },
+                  behindDocument: true,
+                  allowOverlap: true,
+                },
+              })
+            );
+          }
+        }
+
+        let usedMm = topPadMm + Math.max(0, tLogos.dy);
+        children.push(
+          new Paragraph({
+            spacing: { before: convertMillimetersToTwip(Math.max(0, topPadMm + tLogos.dy)), after: 0 },
+            children: floatingRuns,
+          })
+        );
+
         children.push(...buildCoverLogoBlock());
+        if ((showLeft && leftLogo) || (showRight && rightLogo)) {
+          usedMm += logoSizePx * pxToMm + (isLandscape ? 6 : 11);
+        } else {
+          usedMm += 8;
+        }
 
         if (cover.title_top) {
+          const topPt = Math.round(cover.title_top_size * scale * tTitle.scale);
           children.push(
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { after: 60 },
+              spacing: { before: 0, after: 40 },
               children: [
                 new TextRun({
                   text: cover.title_top.toUpperCase(),
                   font: coverWordFont,
                   bold: true,
                   color: titleHex,
-                  size: Math.round(cover.title_top_size * 1.7),
+                  size: topPt * 2,
                 }),
               ],
             })
           );
+          usedMm += topPt * ptToMm * 1.15 + 1.5;
         }
 
         if (cover.title_main) {
+          const mainPt = Math.round(cover.title_main_size * scale * tTitle.scale);
           children.push(
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { after: 180 },
+              spacing: { before: 0, after: isLandscape ? 90 : 140 },
               children: [
                 new TextRun({
                   text: cover.title_main.toUpperCase(),
                   font: coverWordFont,
                   bold: true,
                   color: titleHex,
-                  size: Math.round(cover.title_main_size * 1.7),
+                  size: mainPt * 2,
                 }),
               ],
             })
           );
+          usedMm += mainPt * ptToMm * 1.15 + (isLandscape ? 2.5 : 4.5);
         }
 
         if (cover.show_divider) {
-          children.push(
-            new Table({
-              width: { size: 36, type: WidthType.PERCENTAGE },
-              alignment: AlignmentType.CENTER,
-              borders: {
-                top: noBorder,
-                left: noBorder,
-                right: noBorder,
-                bottom: { style: BorderStyle.SINGLE, size: 18, color: accentHex },
-                insideHorizontal: noBorder,
-                insideVertical: noBorder,
-              },
-              rows: [
-                new TableRow({
-                  children: [
-                    new TableCell({
-                      borders: {
-                        top: noBorder,
-                        left: noBorder,
-                        right: noBorder,
-                        bottom: { style: BorderStyle.SINGLE, size: 18, color: accentHex },
-                      },
-                      children: [new Paragraph({ spacing: { before: 0, after: 0 }, children: [] })],
-                    }),
-                  ],
-                }),
-              ],
-            }),
-            new Paragraph({ spacing: { after: 220 }, children: [] })
-          );
+          const divWPx = Math.min(540, Math.max(40, Math.round(cover.divider_width * scale * tDivider.scale)));
+          const divHPx = Math.min(18, Math.max(3, Math.round((cover.divider_height ?? 5) * tDivider.scale)));
+          const divAsset = makeWordRoundedDividerAsset(cover.accent_color, divWPx, divHPx);
+          if (divAsset) {
+            children.push(
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 40, after: isLandscape ? 100 : 180 },
+                children: [makeWordImageRun(divAsset, divWPx, divHPx)],
+              })
+            );
+          } else {
+            children.push(
+              new Table({
+                width: { size: 36, type: WidthType.PERCENTAGE },
+                alignment: AlignmentType.CENTER,
+                borders: {
+                  top: noBorder,
+                  left: noBorder,
+                  right: noBorder,
+                  bottom: { style: BorderStyle.SINGLE, size: 18, color: accentHex },
+                  insideHorizontal: noBorder,
+                  insideVertical: noBorder,
+                },
+                rows: [
+                  new TableRow({
+                    children: [
+                      new TableCell({
+                        borders: {
+                          top: noBorder,
+                          left: noBorder,
+                          right: noBorder,
+                          bottom: { style: BorderStyle.SINGLE, size: 18, color: accentHex },
+                        },
+                        children: [new Paragraph({ spacing: { before: 0, after: 0 }, children: [] })],
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+              new Paragraph({ spacing: { after: 180 }, children: [] })
+            );
+          }
+          usedMm += divHPx * pxToMm + (isLandscape ? 4.5 : 7);
         }
 
         if (cover.subtitle_line1) {
+          const subPt = Math.round(cover.subtitle_size * scale * tSub.scale);
           children.push(
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { after: 80 },
+              spacing: { before: 0, after: 60 },
               children: [
                 new TextRun({
                   text: cover.subtitle_line1,
                   font: coverWordFont,
                   bold: true,
                   color: titleHex,
-                  size: Math.round(cover.subtitle_size * 1.9),
+                  size: subPt * 2,
                 }),
               ],
             })
           );
+          usedMm += subPt * ptToMm * 1.3 + 2;
         }
 
         if (yearText) {
+          const yrPt = Math.round(cover.year_size * scale * tSub.scale);
           children.push(
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { after: 560 },
+              spacing: { before: 0, after: isLandscape ? 220 : 480 },
               children: [
                 new TextRun({
                   text: yearText,
                   font: coverWordFont,
                   bold: true,
                   color: titleHex,
-                  size: Math.round(cover.year_size * 1.9),
+                  size: yrPt * 2,
                 }),
               ],
             })
           );
+          usedMm += yrPt * ptToMm * 1.3 + (isLandscape ? 5 : 10);
         }
 
         if (badgeText) {
-          children.push(
-            new Table({
-              width: {
-                size: Math.min(96, Math.max(25, cover.badge_width ?? 76)),
-                type: WidthType.PERCENTAGE,
-              },
-              alignment: AlignmentType.CENTER,
-              borders: {
-                ...noCellBorders,
-                insideHorizontal: noBorder,
-                insideVertical: noBorder,
-              },
-              rows: [
-                new TableRow({
-                  children: [
-                    new TableCell({
-                      borders: noCellBorders,
-                      shading: { fill: pillBgHex },
-                      margins: { top: 180, bottom: 180, left: 260, right: 260 },
-                      children: [
-                        new Paragraph({
-                          alignment: AlignmentType.CENTER,
-                          children: [
-                            new TextRun({
-                              text: badgeText,
-                              font: coverWordFont,
-                              bold: true,
-                              color: pillTextHex,
-                              size: Math.round(cover.badge_size * 1.9),
-                            }),
-                          ],
-                        }),
-                        ...(cover.badge_subtext?.trim()
-                          ? [
-                              new Paragraph({
-                                alignment: AlignmentType.CENTER,
-                                spacing: { before: 40 },
-                                children: [
-                                  new TextRun({
-                                    text: cover.badge_subtext,
-                                    font: coverWordFont,
-                                    color: pillTextHex,
-                                    size: Math.round(cover.badge_size * 1.15),
-                                  }),
-                                ],
+          const badgePt = Math.round(cover.badge_size * scale * tBadge.scale);
+          const badgeSubPt = Math.max(8.5, Math.round(cover.badge_size * 0.58 * scale * tBadge.scale));
+          const pctW =
+            Math.min(
+              96,
+              Math.max(25, Math.round((cover.badge_width ?? 76) * (isLandscape ? 0.85 : 1)))
+            ) / 100;
+          const maxBodyPx = (pageW_mm - 32) / pxToMm;
+          const pillRes = makeWordPillBadgeAsset({
+            bgColor: cover.badge_bg_color || '#dfc7f7',
+            textColor: cover.badge_text_color || '#0f172a',
+            mainText: badgeText,
+            subText: cover.badge_subtext,
+            minWidthPx: Math.round(maxBodyPx * pctW * tBadge.scale),
+            maxWidthPx: Math.round(maxBodyPx * 0.96),
+            mainPt: badgePt,
+            subPt: badgeSubPt,
+            fontFamily: coverWordFont,
+          });
+          if (pillRes) {
+            children.push(
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 40, after: isLandscape ? 160 : 320 },
+                children: [makeWordImageRun(pillRes.asset, pillRes.dispW, pillRes.dispH)],
+              })
+            );
+            usedMm += pillRes.dispH * pxToMm + (isLandscape ? 5 : 9);
+          } else {
+            children.push(
+              new Table({
+                width: {
+                  size: Math.min(96, Math.max(25, cover.badge_width ?? 76)),
+                  type: WidthType.PERCENTAGE,
+                },
+                alignment: AlignmentType.CENTER,
+                borders: {
+                  ...noCellBorders,
+                  insideHorizontal: noBorder,
+                  insideVertical: noBorder,
+                },
+                rows: [
+                  new TableRow({
+                    children: [
+                      new TableCell({
+                        borders: noCellBorders,
+                        shading: { fill: pillBgHex },
+                        margins: { top: 180, bottom: 180, left: 260, right: 260 },
+                        children: [
+                          new Paragraph({
+                            alignment: AlignmentType.CENTER,
+                            children: [
+                              new TextRun({
+                                text: badgeText,
+                                font: coverWordFont,
+                                bold: true,
+                                color: pillTextHex,
+                                size: badgePt * 2,
                               }),
-                            ]
-                          : []),
-                      ],
-                    }),
-                  ],
-                }),
-              ],
-            }),
-            new Paragraph({ spacing: { after: 360 }, children: [] })
-          );
+                            ],
+                          }),
+                          ...(cover.badge_subtext?.trim()
+                            ? [
+                                new Paragraph({
+                                  alignment: AlignmentType.CENTER,
+                                  spacing: { before: 40 },
+                                  children: [
+                                    new TextRun({
+                                      text: cover.badge_subtext,
+                                      font: coverWordFont,
+                                      color: pillTextHex,
+                                      size: badgeSubPt * 2,
+                                    }),
+                                  ],
+                                }),
+                              ]
+                            : []),
+                        ],
+                      }),
+                    ],
+                  }),
+                ],
+              }),
+              new Paragraph({ spacing: { after: 280 }, children: [] })
+            );
+            usedMm += 22;
+          }
         }
 
         if (cover.show_student_meta) {
           children.push(
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { after: 480 },
+              spacing: { after: 220 },
               children: [
                 new TextRun({
                   text:
@@ -4035,28 +4719,45 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
               ],
             })
           );
-        } else {
-          children.push(new Paragraph({ spacing: { after: 1200 }, children: [] }));
+          usedMm += 10;
         }
+
+        const footerEstMm = footerLines.reduce((acc, line, idx) => {
+          const isBold = idx < 3;
+          const pt =
+            idx === 2
+              ? Math.round((cover.footer_size + 1.5) * scale * tFooter.scale)
+              : isBold
+                ? Math.round(cover.footer_size * scale * tFooter.scale)
+                : Math.max(7.5, Math.round((cover.footer_size - 2.3) * scale * tFooter.scale));
+          const wrappedEst = line.length > 75 ? 2 : 1;
+          return acc + wrappedEst * pt * ptToMm * 1.4 + 0.9;
+        }, 0);
+        const bodyBudgetMm = pageH_mm - 28 - (isLandscape ? 8 : 12);
+        const footerGapMm = Math.max(4, Math.min(130, bodyBudgetMm - usedMm - footerEstMm));
 
         footerLines.forEach((line, idx) => {
           const isBold = idx < 3;
+          const pt =
+            idx === 2
+              ? Math.round((cover.footer_size + 1.5) * scale * tFooter.scale)
+              : isBold
+                ? Math.round(cover.footer_size * scale * tFooter.scale)
+                : Math.max(7.5, Math.round((cover.footer_size - 2.3) * scale * tFooter.scale));
           children.push(
             new Paragraph({
               alignment: AlignmentType.CENTER,
-              spacing: { before: idx === 3 ? 60 : 0, after: 25 },
+              spacing: {
+                before: idx === 0 ? convertMillimetersToTwip(footerGapMm) : idx === 3 ? 60 : 0,
+                after: 20,
+              },
               children: [
                 new TextRun({
                   text: line,
                   font: coverWordFont,
                   bold: isBold,
                   color: titleHex,
-                  size:
-                    idx === 2
-                      ? Math.round((cover.footer_size + 1.5) * 1.9)
-                      : isBold
-                        ? Math.round(cover.footer_size * 1.9)
-                        : Math.max(15, Math.round((cover.footer_size - 2) * 1.9)),
+                  size: Math.max(15, Math.round(pt * 2)),
                 }),
               ],
             })
@@ -4173,7 +4874,12 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           ...sop.tujuanItems.map((item) => sopBulletPara([{ text: item }], 620)),
           sopSectionHeading('IV. Ruang Lingkup Tugas'),
           sopBodyPara(sop.ruangLingkupIntro),
-          makeWordTable(['Kategori', 'Penjelasan Singkat'], sop.ruangLingkupTable, docWordFont),
+          makeWordTable(
+            ['Kategori', 'Penjelasan Singkat'],
+            sop.ruangLingkupTable,
+            docWordFont,
+            resolveTableStyle(ctx.config, 'sop_ruang_lingkup', 2)
+          ),
           new Paragraph({ spacing: { before: 80 }, children: [] }),
           new Paragraph({
             indent: { left: 320 },
@@ -4203,7 +4909,8 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           makeWordTable(
             ['No', 'Kegiatan', 'Penjelasan', 'Waktu Pelaksanaan'],
             sop.prosedurTable,
-            docWordFont
+            docWordFont,
+            resolveTableStyle(ctx.config, 'sop_prosedur', 4)
           ),
           sopSectionHeading('VI. Evaluasi dan Pelaporan'),
           sopBulletPara([{ text: sop.evaluasiIntro }], 600),
@@ -4260,38 +4967,59 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           })
         );
 
+        const wordAIdStyle = resolveTableStyle(ctx.config, 'lampiran_a_identitas', 4);
+        const wordALangkahStyle = resolveTableStyle(ctx.config, 'lampiran_a_langkah', 1);
+        const wordAIdMargins = {
+          top: Math.round(wordAIdStyle.cellPadPx * 14),
+          bottom: Math.round(wordAIdStyle.cellPadPx * 14),
+          left: Math.round(Math.max(4, wordAIdStyle.cellPadPx * 1.25) * 15),
+          right: Math.round(Math.max(4, wordAIdStyle.cellPadPx * 1.25) * 15),
+        };
+        const wordAIdSize = Math.round(wordAIdStyle.fontSizePt * 2);
+        const wordALangkahSize = Math.round(wordALangkahStyle.fontSizePt * 2);
+        const wordALangkahPadX = Math.round(Math.max(4, wordALangkahStyle.cellPadPx * 1.25) * 15);
+        const wordALangkahPadY = Math.round(wordALangkahStyle.cellPadPx * 14);
+        const wordAIdRowH =
+          wordAIdStyle.minRowHeightPx > 0
+            ? { value: Math.round(wordAIdStyle.minRowHeightPx * 15), rule: HeightRule.ATLEAST }
+            : undefined;
+        const wordALangkahRowH =
+          wordALangkahStyle.minRowHeightPx > 0
+            ? { value: Math.round(wordALangkahStyle.minRowHeightPx * 15), rule: HeightRule.ATLEAST }
+            : undefined;
+
         const photoCell = new TableCell({
           rowSpan: 8,
-          width: { size: 22, type: WidthType.PERCENTAGE },
+          width: { size: wordAIdStyle.colWidths[3], type: WidthType.PERCENTAGE },
           verticalAlign: VerticalAlign.CENTER,
-          margins: compactMargins,
+          margins: wordAIdMargins,
           children: [
             new Paragraph({
               alignment: AlignmentType.CENTER,
               children: stPhoto
                 ? [makeWordImageRun(stPhoto, 88, 118)]
-                : [new TextRun({ text: 'Foto 4 × 6', font: docWordFont, bold: true, size: 19 })],
+                : [new TextRun({ text: 'Foto 4 × 6', font: docWordFont, bold: true, size: wordAIdSize })],
             }),
           ],
         });
 
         const identityTableRows = dataA.identityRows.map(([label, val], idx) => {
           const labelCell = new TableCell({
-            width: { size: 28, type: WidthType.PERCENTAGE },
-            margins: compactMargins,
+            width: { size: wordAIdStyle.colWidths[0], type: WidthType.PERCENTAGE },
+            margins: wordAIdMargins,
             children: [
               new Paragraph({
-                children: [new TextRun({ text: label, font: docWordFont, size: 18 })],
+                children: [new TextRun({ text: label, font: docWordFont, size: wordAIdSize })],
               }),
             ],
           });
           const colonCell = new TableCell({
-            width: { size: 4, type: WidthType.PERCENTAGE },
-            margins: { top: 55, bottom: 55, left: 40, right: 40 },
+            width: { size: wordAIdStyle.colWidths[1], type: WidthType.PERCENTAGE },
+            margins: { top: wordAIdMargins.top, bottom: wordAIdMargins.bottom, left: 40, right: 40 },
             children: [
               new Paragraph({
                 alignment: AlignmentType.CENTER,
-                children: [new TextRun({ text: ':', font: docWordFont, size: 18 })],
+                children: [new TextRun({ text: ':', font: docWordFont, size: wordAIdSize })],
               }),
             ],
           });
@@ -4299,14 +5027,15 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           if (idx === 0) {
             return new TableRow({
               cantSplit: true,
+              height: wordAIdRowH,
               children: [
                 labelCell,
                 colonCell,
                 new TableCell({
-                  width: { size: 46, type: WidthType.PERCENTAGE },
-                  margins: compactMargins,
+                  width: { size: wordAIdStyle.colWidths[2], type: WidthType.PERCENTAGE },
+                  margins: wordAIdMargins,
                   children: [
-                    new Paragraph({ children: [new TextRun({ text: val, font: docWordFont, size: 18 })] }),
+                    new Paragraph({ children: [new TextRun({ text: val, font: docWordFont, size: wordAIdSize })] }),
                   ],
                 }),
                 photoCell,
@@ -4316,14 +5045,15 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           if (idx < 8) {
             return new TableRow({
               cantSplit: true,
+              height: wordAIdRowH,
               children: [
                 labelCell,
                 colonCell,
                 new TableCell({
-                  width: { size: 46, type: WidthType.PERCENTAGE },
-                  margins: compactMargins,
+                  width: { size: wordAIdStyle.colWidths[2], type: WidthType.PERCENTAGE },
+                  margins: wordAIdMargins,
                   children: [
-                    new Paragraph({ children: [new TextRun({ text: val, font: docWordFont, size: 18 })] }),
+                    new Paragraph({ children: [new TextRun({ text: val, font: docWordFont, size: wordAIdSize })] }),
                   ],
                 }),
               ],
@@ -4331,15 +5061,19 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           }
           return new TableRow({
             cantSplit: true,
+            height: wordAIdRowH,
             children: [
               labelCell,
               colonCell,
               new TableCell({
                 columnSpan: 2,
-                width: { size: 68, type: WidthType.PERCENTAGE },
-                margins: compactMargins,
+                width: {
+                  size: wordAIdStyle.colWidths[2] + wordAIdStyle.colWidths[3],
+                  type: WidthType.PERCENTAGE,
+                },
+                margins: wordAIdMargins,
                 children: [
-                  new Paragraph({ children: [new TextRun({ text: val, font: docWordFont, size: 18 })] }),
+                  new Paragraph({ children: [new TextRun({ text: val, font: docWordFont, size: wordAIdSize })] }),
                 ],
               }),
             ],
@@ -4348,7 +5082,8 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
 
         children.push(
           new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
+            width: { size: wordAIdStyle.widthPct, type: WidthType.PERCENTAGE },
+            alignment: AlignmentType.CENTER,
             borders: gridBorders,
             rows: identityTableRows,
           }),
@@ -4386,21 +5121,28 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
             children: [new TextRun({ text: dataA.langkahPrompt, font: docWordFont, size: 18 })],
           }),
           new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
+            width: { size: wordALangkahStyle.widthPct, type: WidthType.PERCENTAGE },
+            alignment: AlignmentType.CENTER,
             borders: gridBorders,
             rows: [
               new TableRow({
                 cantSplit: true,
+                height: wordALangkahRowH,
                 children: [
                   new TableCell({
-                    margins: { top: 90, bottom: 240, left: 100, right: 100 },
+                    margins: {
+                      top: wordALangkahPadY,
+                      bottom: Math.max(240, wordALangkahPadY),
+                      left: wordALangkahPadX,
+                      right: wordALangkahPadX,
+                    },
                     children: [
                       new Paragraph({
                         children: [
                           new TextRun({
                             text: dataA.langkahPencapaian || ' ',
                             font: docWordFont,
-                            size: 18,
+                            size: wordALangkahSize,
                           }),
                         ],
                       }),
@@ -4410,9 +5152,15 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
               }),
               new TableRow({
                 cantSplit: true,
+                height: wordALangkahRowH,
                 children: [
                   new TableCell({
-                    margins: compactMargins,
+                    margins: {
+                      top: wordALangkahPadY,
+                      bottom: wordALangkahPadY,
+                      left: wordALangkahPadX,
+                      right: wordALangkahPadX,
+                    },
                     children: [
                       new Paragraph({
                         children: [
@@ -4420,7 +5168,7 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                             const selected = dataA.rencanaLulus === choice;
                             return [
                               ...(i > 0
-                                ? [new TextRun({ text: '/', font: docWordFont, size: 18 })]
+                                ? [new TextRun({ text: '/', font: docWordFont, size: wordALangkahSize })]
                                 : []),
                               new TextRun({
                                 text: choice,
@@ -4429,14 +5177,14 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                                 border: selected
                                   ? { style: BorderStyle.SINGLE, size: 6, color: '0F172A', space: 2 }
                                   : undefined,
-                                size: 18,
+                                size: wordALangkahSize,
                               }),
                             ];
                           }),
                           new TextRun({
                             text: ' (lingkari yang sesuai)',
                             font: docWordFont,
-                            size: 18,
+                            size: wordALangkahSize,
                           }),
                         ],
                       }),
@@ -4446,16 +5194,22 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
               }),
               new TableRow({
                 cantSplit: true,
+                height: wordALangkahRowH,
                 children: [
                   new TableCell({
-                    margins: compactMargins,
+                    margins: {
+                      top: wordALangkahPadY,
+                      bottom: wordALangkahPadY,
+                      left: wordALangkahPadX,
+                      right: wordALangkahPadX,
+                    },
                     children: [
                       new Paragraph({
                         children: [
                           new TextRun({
                             text: 'Jika kuliah, program studi yang akan dipilih: ',
                             font: docWordFont,
-                            size: 18,
+                            size: wordALangkahSize,
                           }),
                           ...(dataA.prodiPilihan
                             ? [
@@ -4463,7 +5217,7 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                                   text: dataA.prodiPilihan,
                                   font: docWordFont,
                                   bold: true,
-                                  size: 18,
+                                  size: wordALangkahSize,
                                 }),
                               ]
                             : []),
@@ -4475,13 +5229,19 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
               }),
               new TableRow({
                 cantSplit: true,
+                height: wordALangkahRowH,
                 children: [
                   new TableCell({
-                    margins: { top: 70, bottom: 240, left: 100, right: 100 },
+                    margins: {
+                      top: wordALangkahPadY,
+                      bottom: Math.max(240, wordALangkahPadY),
+                      left: wordALangkahPadX,
+                      right: wordALangkahPadX,
+                    },
                     children: [
                       new Paragraph({
                         children: [
-                          new TextRun({ text: 'Catatan Khusus Siswa:', font: docWordFont, size: 18 }),
+                          new TextRun({ text: 'Catatan Khusus Siswa:', font: docWordFont, size: wordALangkahSize }),
                         ],
                       }),
                       ...(dataA.catatanKhusus
@@ -4492,7 +5252,7 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                                 new TextRun({
                                   text: dataA.catatanKhusus,
                                   font: docWordFont,
-                                  size: 18,
+                                  size: wordALangkahSize,
                                 }),
                               ],
                             }),
@@ -4606,7 +5366,8 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                   (p) => getSnapshotForPeriode(st.perkembangan, p.value)[r.key] || '-'
                 ),
               ]),
-              docWordFont
+              docWordFont,
+              resolveTableStyle(ctx.config, 'lampiran_b_rekap', 2 + visiblePeriodesMeta.length)
             )
           );
         } else {
@@ -4619,7 +5380,8 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                 `Catatan Capaian & Pembinaan Guru Wali (${effectiveSinglePeriode})`,
               ],
               rowsMeta.map((r) => [r.no, r.label, snap[r.key] || '-']),
-              docWordFont
+              docWordFont,
+              resolveTableStyle(ctx.config, 'lampiran_b_single', 3)
             )
           );
         }
@@ -4638,7 +5400,15 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           insideHorizontal: cellBorder,
           insideVertical: cellBorder,
         };
-        const cellMargins = { top: 80, bottom: 80, left: 95, right: 95 };
+        const wordCStyle = resolveTableStyle(ctx.config, 'lampiran_c_rekap', 6);
+        const wordCPadY = Math.round(wordCStyle.cellPadPx * 14);
+        const wordCPadX = Math.round(Math.max(4, wordCStyle.cellPadPx * 1.25) * 15);
+        const cellMargins = { top: wordCPadY, bottom: wordCPadY, left: wordCPadX, right: wordCPadX };
+        const wordCSize = Math.round(wordCStyle.fontSizePt * 2);
+        const wordCRowH =
+          wordCStyle.minRowHeightPx > 0
+            ? { value: Math.round(wordCStyle.minRowHeightPx * 15), rule: HeightRule.ATLEAST }
+            : undefined;
         const headersC = ['No', 'Tanggal / Sesi', 'Murid & Bidang', 'Topik & Uraian', 'Tindak Lanjut', 'Foto'];
 
         const rowsC =
@@ -4653,35 +5423,36 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                   validDocPhoto && l.foto_url ? getPreloadedImage(imageMap, l.foto_url) : null;
                 return new TableRow({
                   cantSplit: true,
+                  height: wordCRowH,
                   children: [
                     new TableCell({
-                      width: { size: 5, type: WidthType.PERCENTAGE },
+                      width: { size: wordCStyle.colWidths[0], type: WidthType.PERCENTAGE },
                       margins: cellMargins,
                       children: [
                         new Paragraph({
                           alignment: AlignmentType.CENTER,
                           children: [
-                            new TextRun({ text: String(idx + 1), font: docWordFont, size: 17 }),
+                            new TextRun({ text: String(idx + 1), font: docWordFont, size: wordCSize }),
                           ],
                         }),
                       ],
                     }),
                     new TableCell({
-                      width: { size: 15, type: WidthType.PERCENTAGE },
+                      width: { size: wordCStyle.colWidths[1], type: WidthType.PERCENTAGE },
                       margins: cellMargins,
                       children: [
                         new Paragraph({
-                          children: [new TextRun({ text: l.tanggal, font: docWordFont, size: 17 })],
+                          children: [new TextRun({ text: l.tanggal, font: docWordFont, size: wordCSize })],
                         }),
                         new Paragraph({
                           children: [
-                            new TextRun({ text: `Sesi ${l.sesi_ke}`, font: docWordFont, size: 17 }),
+                            new TextRun({ text: `Sesi ${l.sesi_ke}`, font: docWordFont, size: wordCSize }),
                           ],
                         }),
                       ],
                     }),
                     new TableCell({
-                      width: { size: 19, type: WidthType.PERCENTAGE },
+                      width: { size: wordCStyle.colWidths[2], type: WidthType.PERCENTAGE },
                       margins: cellMargins,
                       children: [
                         new Paragraph({
@@ -4690,17 +5461,17 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                               text: l.student_name,
                               font: docWordFont,
                               bold: true,
-                              size: 17,
+                              size: wordCSize,
                             }),
                           ],
                         }),
                         new Paragraph({
-                          children: [new TextRun({ text: l.kategori, font: docWordFont, size: 17 })],
+                          children: [new TextRun({ text: l.kategori, font: docWordFont, size: wordCSize })],
                         }),
                       ],
                     }),
                     new TableCell({
-                      width: { size: 28, type: WidthType.PERCENTAGE },
+                      width: { size: wordCStyle.colWidths[3], type: WidthType.PERCENTAGE },
                       margins: cellMargins,
                       children: [
                         new Paragraph({
@@ -4710,38 +5481,38 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                               text: l.topik || '-',
                               font: docWordFont,
                               bold: true,
-                              size: 17,
+                              size: wordCSize,
                             }),
                           ],
                         }),
                         new Paragraph({
                           children: [
-                            new TextRun({ text: l.uraian || '-', font: docWordFont, size: 17 }),
+                            new TextRun({ text: l.uraian || '-', font: docWordFont, size: wordCSize }),
                           ],
                         }),
                       ],
                     }),
                     new TableCell({
-                      width: { size: 21, type: WidthType.PERCENTAGE },
+                      width: { size: wordCStyle.colWidths[4], type: WidthType.PERCENTAGE },
                       margins: cellMargins,
                       children: (l.tindak_lanjut || '-')
                         .split('\n')
                         .map(
                           (tl) =>
                             new Paragraph({
-                              children: [new TextRun({ text: tl || '-', font: docWordFont, size: 17 })],
+                              children: [new TextRun({ text: tl || '-', font: docWordFont, size: wordCSize })],
                             })
                         ),
                     }),
                     new TableCell({
-                      width: { size: 12, type: WidthType.PERCENTAGE },
+                      width: { size: wordCStyle.colWidths[5], type: WidthType.PERCENTAGE },
                       margins: cellMargins,
                       children: [
                         new Paragraph({
                           alignment: AlignmentType.CENTER,
                           children: photoAsset
                             ? [makeWordImageRun(photoAsset, 64, 48)]
-                            : [new TextRun({ text: '-', font: docWordFont, size: 17 })],
+                            : [new TextRun({ text: '-', font: docWordFont, size: wordCSize })],
                         }),
                       ],
                     }),
@@ -4763,7 +5534,7 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                               text: 'Belum ada catatan pertemuan perwalian untuk murid ini.',
                               font: docWordFont,
                               color: '64748B',
-                              size: 18,
+                              size: wordCSize,
                             }),
                           ],
                         }),
@@ -4800,7 +5571,8 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
             ],
           }),
           new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
+            width: { size: wordCStyle.widthPct, type: WidthType.PERCENTAGE },
+            alignment: AlignmentType.CENTER,
             borders: tableBorders,
             rows: [
               new TableRow({
@@ -4809,6 +5581,7 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                 children: headersC.map(
                   (h, hi) =>
                     new TableCell({
+                      width: { size: wordCStyle.colWidths[hi], type: WidthType.PERCENTAGE },
                       shading: { fill: 'F1F5F9' },
                       margins: cellMargins,
                       children: [
@@ -4816,7 +5589,7 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                           alignment:
                             hi === 0 || hi === 5 ? AlignmentType.CENTER : AlignmentType.LEFT,
                           children: [
-                            new TextRun({ text: h, font: docWordFont, bold: true, size: 18 }),
+                            new TextRun({ text: h, font: docWordFont, bold: true, size: wordCSize }),
                           ],
                         }),
                       ],
@@ -4879,7 +5652,8 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
                 `${calcAttendancePct(sliced)}%`,
               ];
             }),
-            docWordFont
+            docWordFont,
+            resolveTableStyle(ctx.config, 'lampiran_d_hadir', 4 + sessCount)
           )
         );
 
@@ -5082,6 +5856,16 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
           ],
         ];
 
+        const wordEStyle = resolveTableStyle(ctx.config, 'lampiran_e_bk', 2);
+        const wordEPadY = Math.round(wordEStyle.cellPadPx * 14);
+        const wordEPadX = Math.round(Math.max(4, wordEStyle.cellPadPx * 1.25) * 15);
+        const wordEMargins = { top: wordEPadY, bottom: wordEPadY, left: wordEPadX, right: wordEPadX };
+        const wordESize = Math.round(wordEStyle.fontSizePt * 2);
+        const wordERowH =
+          wordEStyle.minRowHeightPx > 0
+            ? { value: Math.round(wordEStyle.minRowHeightPx * 15), rule: HeightRule.ATLEAST }
+            : undefined;
+
         children.push(
           new Paragraph({
             spacing: { before: 140, after: 80 },
@@ -5095,7 +5879,8 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
             ],
           }),
           new Table({
-            width: { size: 100, type: WidthType.PERCENTAGE },
+            width: { size: wordEStyle.widthPct, type: WidthType.PERCENTAGE },
+            alignment: AlignmentType.CENTER,
             borders: {
               top: cellBorderE,
               bottom: cellBorderE,
@@ -5108,23 +5893,24 @@ export async function exportPrintDocToWord(rootCtx: PrintExportContext) {
               ([k, v]) =>
                 new TableRow({
                   cantSplit: true,
+                  height: wordERowH,
                   children: [
                     new TableCell({
-                      width: { size: 32, type: WidthType.PERCENTAGE },
+                      width: { size: wordEStyle.colWidths[0], type: WidthType.PERCENTAGE },
                       shading: { fill: 'F8FAFC' },
-                      margins: marginsE,
+                      margins: wordEMargins,
                       children: [
                         new Paragraph({
-                          children: [new TextRun({ text: k, font: docWordFont, bold: true, size: 17 })],
+                          children: [new TextRun({ text: k, font: docWordFont, bold: true, size: wordESize })],
                         }),
                       ],
                     }),
                     new TableCell({
-                      width: { size: 68, type: WidthType.PERCENTAGE },
-                      margins: marginsE,
+                      width: { size: wordEStyle.colWidths[1], type: WidthType.PERCENTAGE },
+                      margins: wordEMargins,
                       children: [
                         new Paragraph({
-                          children: [new TextRun({ text: v, font: docWordFont, size: 17 })],
+                          children: [new TextRun({ text: v, font: docWordFont, size: wordESize })],
                         }),
                       ],
                     }),

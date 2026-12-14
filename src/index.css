@@ -96,14 +96,31 @@
     color: #000000 !important;
     margin: 0 !important;
     padding: 0 !important;
+    width: auto !important;
+    height: auto !important;
   }
 
   .no-print {
     display: none !important;
   }
 
+  .app-shell,
+  .app-main-wrap,
+  .app-main-content,
+  .print-workspace-grid {
+    display: block !important;
+    width: 100% !important;
+    max-width: none !important;
+    min-height: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    gap: 0 !important;
+    background: #ffffff !important;
+  }
+
   .print-only-root {
     display: block !important;
+    grid-column: auto !important;
     width: 100% !important;
     max-height: none !important;
     overflow: visible !important;
@@ -111,11 +128,24 @@
     padding: 0 !important;
     box-shadow: none !important;
     border: none !important;
+    border-radius: 0 !important;
     background: transparent !important;
   }
 
   .print-zoom-wrapper {
+    display: block !important;
     zoom: 1 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    gap: 0 !important;
+  }
+
+  .print-zoom-wrapper > div {
+    display: block !important;
+    gap: 0 !important;
+    margin: 0 !important;
+    padding: 0 !important;
   }
 
   .f4-page,
@@ -142,10 +172,21 @@
     break-after: page;
   }
 
+  .f4-page.f4-cover-page {
+    height: 329.5mm !important;
+    min-height: 329.5mm !important;
+    overflow: hidden !important;
+  }
+
   .f4-page.f4-page-landscape {
     page: f4-landscape;
     width: 330mm !important;
     min-height: 214mm !important;
+  }
+
+  .f4-page.f4-page-landscape.f4-cover-page {
+    height: 214.5mm !important;
+    min-height: 214.5mm !important;
   }
 
   .f4-page:last-child {
@@ -164,4 +205,23 @@
     color: #0f172a !important;
   }
 }
+
+.resizable-report-table table {
+  table-layout: fixed;
+}
+
+.resizable-report-table table th,
+.resizable-report-table table td {
+  padding-top: var(--rt-pad-y, 4px) !important;
+  padding-bottom: var(--rt-pad-y, 4px) !important;
+  padding-left: var(--rt-pad-x, 7px) !important;
+  padding-right: var(--rt-pad-x, 7px) !important;
+  overflow-wrap: break-word;
+  word-wrap: break-word;
+}
+
+.resizable-report-table table tbody td {
+  height: var(--rt-row-h, auto);
+}
+
 

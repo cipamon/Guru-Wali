@@ -371,6 +371,25 @@ export interface CoverConfig {
   elements?: Partial<Record<CoverElementKey, CoverElementTransform>>;
 }
 
+export type PrintTableId =
+  | 'sop_ruang_lingkup'
+  | 'sop_prosedur'
+  | 'lampiran_a_identitas'
+  | 'lampiran_a_langkah'
+  | 'lampiran_b_rekap'
+  | 'lampiran_b_single'
+  | 'lampiran_c_rekap'
+  | 'lampiran_d_hadir'
+  | 'lampiran_e_bk';
+
+export interface TableStyleConfig {
+  widthPct?: number;
+  fontSizePt?: number;
+  cellPadPx?: number;
+  minRowHeightPx?: number;
+  colWidths?: number[];
+}
+
 export interface WcPrintConfig extends SignatureSettings {
   tahun_ajaran: string;
   tempat_tanggal: string;
@@ -398,6 +417,7 @@ export interface WcPrintConfig extends SignatureSettings {
   doc_font?: FontFamilyChoice;
   ttd_landscape?: SignatureSettings;
   cover_config?: CoverConfig;
+  table_styles?: Partial<Record<PrintTableId, TableStyleConfig>>;
 }
 
 export type ThemeAccentId =

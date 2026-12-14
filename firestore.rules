@@ -158,7 +158,7 @@ service cloud.firestore {
           'ttd_left_rows', 'ttd_right_rows',
           'ttd_kepsek_transform', 'ttd_guru_transform', 'stempel_kepsek_transform',
           'nama_sekolah', 'nama_guru_wali', 'nip_guru_wali', 'nama_kepsek', 'nip_kepsek',
-          'orientations', 'doc_font', 'ttd_landscape', 'cover_config'
+          'orientations', 'doc_font', 'ttd_landscape', 'cover_config', 'table_styles'
         ])
         && isOptStr(data, 'tahun_ajaran', 64)
         && isOptStr(data, 'tempat_tanggal', 160)
@@ -196,7 +196,8 @@ service cloud.firestore {
         && (!('orientations' in data) || data.orientations is map)
         && isOptStr(data, 'doc_font', 40)
         && (!('ttd_landscape' in data) || data.ttd_landscape is map)
-        && (!('cover_config' in data) || data.cover_config is map);
+        && (!('cover_config' in data) || data.cover_config is map)
+        && (!('table_styles' in data) || (data.table_styles is map && data.table_styles.size() <= 12));
     }
 
     function isValidWcAppConfig(data) {

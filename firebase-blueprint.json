@@ -165,7 +165,8 @@
         "orientations": { "type": "object" },
         "doc_font": { "type": "string", "maxLength": 40 },
         "ttd_landscape": { "type": "object" },
-        "cover_config": { "type": "object" }
+        "cover_config": { "type": "object" },
+        "table_styles": { "type": "object" }
       }
     },
     "WcAppConfig": {

@@ -51,6 +51,7 @@ import {
   EyeOff,
   PenTool,
   Stamp,
+  Table2,
 } from 'lucide-react';
 import {
   computeEndDateForMonths,
@@ -65,8 +66,11 @@ import { doc, setDoc } from 'firebase/firestore';
 import {
   COLLECTIONS,
   db,
+  DEFAULT_APP_CONFIG,
   DEFAULT_COVER_CONFIG,
+  DEFAULT_LOGO_URL,
   DEFAULT_PRINT_CONFIG,
+  getCoverElementBounds,
   resolveCoverConfig,
   resolveCoverDetails,
   sanitizePrintConfigForFirestore,
@@ -99,6 +103,14 @@ import {
   type PrintExportGuruBundle,
   type SopTextRun,
 } from '../lib/docExportImport';
+import { ResizablePrintTable } from './ResizablePrintTable';
+import {
+  PRINT_TABLE_META,
+  getPrintTableMeta,
+  isTableStyleCustomized,
+  normalizeColWidthsSum,
+  resolveTableStyle,
+} from '../lib/tableStyles';
 import type {
   CoverConfig,
   CoverElementKey,
@@ -109,10 +121,13 @@ import type {
   KopLine,
   PaperOrientation,
   PrintDocumentType,
+  PrintTableId,
   SheetKey,
   SignatureImageTransform,
   SignatureRow,
   SignatureSettings,
+  TableStyleConfig,
+  WcAppConfig,
   WcLog,
   WcPrintConfig,
   WcStudent,
@@ -226,6 +241,7 @@ const resolveFontStack = (font?: FontFamilyChoice): string => {
 
 interface PrintSystemViewProps {
   config: WcPrintConfig;
+  appConfig?: WcAppConfig;
   students: WcStudent[];
   logs: WcLog[];
   currentUser?: WcUser | null;
@@ -262,6 +278,7 @@ const SHEET_META: { key: SheetKey; label: string }[] = [
 
 export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
   config,
+  appConfig,
   students,
   logs,
   currentUser,
@@ -310,6 +327,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     sampul: boolean;
     font: boolean;
     orientasi: boolean;
+    tabel: boolean;
     logo: boolean;
     kop: boolean;
     ttd: boolean;
@@ -318,10 +336,14 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     sampul: true,
     font: true,
     orientasi: true,
+    tabel: false,
     logo: true,
     kop: true,
     ttd: true,
   });
+  const [selectedTableId, setSelectedTableId] = useState<PrintTableId | null>(null);
+  const [sidebarTableId, setSidebarTableId] = useState<PrintTableId>('sop_prosedur');
+  const [showTableGuides, setShowTableGuides] = useState<boolean>(false);
   const [previewPos, setPreviewPos] = useState<'side' | 'bottom'>('side');
   const [previewZoom, setPreviewZoom] = useState<number>(0.72);
   const [sigEditMode, setSigEditMode] = useState<PaperOrientation>('portrait');
@@ -417,6 +439,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
       sampul: open,
       font: open,
       orientasi: open,
+      tabel: open,
       logo: open,
       kop: open,
       ttd: open,
@@ -449,12 +472,13 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     key: CoverElementKey,
     patch: Partial<CoverElementTransform>
   ) => {
+    const bounds = getCoverElementBounds(key);
     setDraft((prev) => {
       const resolved = resolveCoverConfig(prev);
       const prevEl = resolved.elements?.[key] ?? { x: 0, y: 0, scale: 1, rotate: 0 };
       const nextEl: CoverElementTransform = {
-        x: Math.max(-1400, Math.min(1400, Math.round(patch.x ?? prevEl.x ?? 0))),
-        y: Math.max(-1400, Math.min(1400, Math.round(patch.y ?? prevEl.y ?? 0))),
+        x: Math.max(bounds.minX, Math.min(bounds.maxX, Math.round(patch.x ?? prevEl.x ?? 0))),
+        y: Math.max(bounds.minY, Math.min(bounds.maxY, Math.round(patch.y ?? prevEl.y ?? 0))),
         scale: Math.max(
           0.15,
           Math.min(4.0, Number((patch.scale ?? prevEl.scale ?? 1).toFixed(2)))
@@ -506,18 +530,84 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     );
   }, [currentCover.elements]);
 
+  const updateTableStyle = (tableId: PrintTableId, next: TableStyleConfig) => {
+    setDraft((prev) => ({
+      ...prev,
+      table_styles: {
+        ...(prev.table_styles || {}),
+        [tableId]: next,
+      },
+    }));
+  };
+
+  const resetTableStyle = (tableId: PrintTableId) => {
+    setDraft((prev) => {
+      const nextMap = { ...(prev.table_styles || {}) };
+      delete nextMap[tableId];
+      return {
+        ...prev,
+        table_styles: nextMap,
+      };
+    });
+  };
+
+  const resetAllTableStyles = () => {
+    setDraft((prev) => ({
+      ...prev,
+      table_styles: {},
+    }));
+  };
+
+  const openManualTableSidebar = (tableId: PrintTableId) => {
+    setSelectedTableId(tableId);
+    setSidebarTableId(tableId);
+    setShowSettings(true);
+    setOpenSections((prev) => ({ ...prev, tabel: true }));
+  };
+
+  const handleSelectTable = (tableId: PrintTableId) => {
+    setSelectedTableId(tableId);
+    setSidebarTableId(tableId);
+  };
+
+  const updateManualColWidth = (
+    tableId: PrintTableId,
+    colIdx: number,
+    newVal: number,
+    expectedCols: number
+  ) => {
+    const resolved = resolveTableStyle(draft, tableId, expectedCols);
+    const cols = [...resolved.colWidths];
+    if (cols.length <= 1 || colIdx < 0 || colIdx >= cols.length) return;
+    const clampedTarget = Math.min(90, Math.max(2.5, Number.isFinite(newVal) ? newVal : cols[colIdx]));
+    const otherIndices = cols.map((_, idx) => idx).filter((idx) => idx !== colIdx);
+    const remainingTarget = 100 - clampedTarget;
+    const otherSum = otherIndices.reduce((acc, idx) => acc + cols[idx], 0);
+    const updated = [...cols];
+    updated[colIdx] = Number(clampedTarget.toFixed(1));
+    otherIndices.forEach((idx) => {
+      const share = otherSum > 0 ? cols[idx] / otherSum : 1 / otherIndices.length;
+      updated[idx] = Number(Math.max(2.5, remainingTarget * share).toFixed(1));
+    });
+    updateTableStyle(tableId, {
+      ...resolved,
+      colWidths: normalizeColWidthsSum(updated, 2.5),
+    });
+  };
+
   useEffect(() => {
     if (!activeDragKey) return;
     const onPointerMove = (ev: PointerEvent) => {
       const st = coverDragRef.current;
       if (!st) return;
+      const bounds = getCoverElementBounds(st.key);
       const zoomFactor = Math.max(0.25, previewZoom);
       const dx = Math.round((ev.clientX - st.startClientX) / zoomFactor);
       const dy = Math.round((ev.clientY - st.startClientY) / zoomFactor);
-      let nextX = Math.max(-1400, Math.min(1400, st.origX + dx));
-      const nextY = Math.max(-1400, Math.min(1400, st.origY + dy));
+      let nextX = Math.max(bounds.minX, Math.min(bounds.maxX, st.origX + dx));
+      const nextY = Math.max(bounds.minY, Math.min(bounds.maxY, st.origY + dy));
       const isCenterable = st.key !== 'ornament_left' && st.key !== 'ornament_right';
-      if (isCenterable && Math.abs(nextX) <= 6) {
+      if (isCenterable && !ev.shiftKey && Math.abs(nextX) <= 3) {
         nextX = 0;
         setCoverSnappedX(true);
       } else {
@@ -1340,6 +1430,76 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
     }
   };
 
+  const hasCustomAppLogo = Boolean(
+    appConfig?.app_logo && appConfig.app_logo.trim() && appConfig.app_logo !== DEFAULT_LOGO_URL
+  );
+  const hasCustomAppSchool = Boolean(
+    appConfig?.school_name &&
+      appConfig.school_name.trim() &&
+      appConfig.school_name.trim().toUpperCase() !== DEFAULT_PRINT_CONFIG.nama_sekolah.toUpperCase()
+  );
+  const isDraftUsingDefaultBranding =
+    draft.nama_sekolah.trim().toUpperCase() === DEFAULT_PRINT_CONFIG.nama_sekolah.toUpperCase() ||
+    draft.logo_kiri === DEFAULT_LOGO_URL;
+  const hasAppBrandingMismatch =
+    isDraftUsingDefaultBranding && (hasCustomAppLogo || hasCustomAppSchool);
+
+  const applyAppBrandingToPrint = async (saveNow = true) => {
+    const customLogo = hasCustomAppLogo ? appConfig!.app_logo.trim() : '';
+    const customSchool = appConfig?.school_name?.trim() || '';
+    const customAddress = appConfig?.school_address?.trim() || '';
+    const nextKopLines = draft.kop_lines.map((line, idx) => {
+      const upper = (line.text || '').toUpperCase();
+      if (idx === 2 && customSchool && upper.includes('JAYAKARTA')) {
+        return { ...line, text: customSchool.toUpperCase() };
+      }
+      if (idx === 3 && customAddress && upper.includes('MENTENG')) {
+        return { ...line, text: customAddress };
+      }
+      return line;
+    });
+    const replaceSchoolInRows = (rows: SignatureRow[]) =>
+      rows.map((r) =>
+        customSchool && /Jayakarta/i.test(r.text)
+          ? { ...r, text: r.text.replace(/SMA NEGERI 1 JAYAKARTA/gi, customSchool) }
+          : r
+      );
+    const nextConfig = sanitizePrintConfigForFirestore({
+      ...draft,
+      ...(customLogo ? { logo_kiri: customLogo, logo_kanan: customLogo } : {}),
+      ...(customSchool ? { nama_sekolah: customSchool } : {}),
+      kop_lines: nextKopLines,
+      ttd_left_rows: replaceSchoolInRows(draft.ttd_left_rows),
+      ttd_landscape: draft.ttd_landscape
+        ? {
+            ...draft.ttd_landscape,
+            ttd_left_rows: replaceSchoolInRows(draft.ttd_landscape.ttd_left_rows),
+          }
+        : undefined,
+    });
+    setDraft(nextConfig);
+    if (!saveNow) {
+      setSavedNotice('Logo & nama sekolah dari Pengaturan Aplikasi diterapkan ke pratinjau.');
+      return;
+    }
+    setSaving(true);
+    setPrintError('');
+    try {
+      await savePrintConfig(nextConfig);
+      prevIncomingConfigJsonRef.current = JSON.stringify(nextConfig);
+      onConfigSaved?.(nextConfig);
+      setSavedNotice(
+        'Logo & identitas sekolah dari Pengaturan Aplikasi berhasil dipulihkan dan disimpan.'
+      );
+    } catch (err) {
+      setPrintError(
+        err instanceof Error ? err.message : 'Gagal menyimpan pemulihan logo & identitas.'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleLogoUpload = async (side: 'logo_kiri' | 'logo_kanan', file: File | undefined) => {
     if (!file) return;
     const compressed = await compressImageFile(file, 320, 0.8);
@@ -2116,15 +2276,18 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         transformOrigin: origin,
         touchAction: coverDragMode ? 'none' : undefined,
       };
+      const isAbsoluteEl = key === 'ornament_left' || key === 'ornament_right';
       const interactiveClass = coverDragMode
-        ? `cover-el-draggable relative select-none cursor-move rounded-lg transition-[box-shadow] ${
+        ? `cover-el-draggable ${isAbsoluteEl ? 'absolute' : 'relative'} select-none cursor-move rounded-lg transition-[box-shadow] ${
             isDragging
               ? 'ring-2 ring-purple-600 ring-offset-2 ring-offset-white/80 shadow-lg z-40'
               : isSelected
                 ? 'ring-2 ring-purple-600 ring-offset-2 ring-offset-white/70 z-30'
-                : 'hover:ring-2 hover:ring-purple-400/80 hover:ring-dashed'
+                : 'z-10 hover:ring-2 hover:ring-purple-400/80 hover:ring-dashed'
           }`
-        : '';
+        : isAbsoluteEl
+          ? 'z-10 pointer-events-none select-none'
+          : '';
       return {
         style,
         className: interactiveClass,
@@ -2513,7 +2676,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           )}
           {renderCoverQuickBar()}
           <div
-            className={getPageClass('sampul', 'relative overflow-hidden flex flex-col justify-between')}
+            className={getPageClass('sampul', 'f4-cover-page relative overflow-hidden flex flex-col justify-between')}
             style={{ ...getPageStyle(), fontFamily: coverFontStack }}
             onClick={() => {
               if (Date.now() - justFinishedCoverActionRef.current < 300) return;
@@ -2683,7 +2846,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         <div
           className={getPageClass(
             'sampul',
-            'relative overflow-hidden flex flex-col justify-between'
+            'f4-cover-page relative overflow-hidden flex flex-col justify-between'
           )}
           style={{
             ...getPageStyle(),
@@ -2707,11 +2870,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             <>
               {/* Bottom-Left Purple + Gold Curved Ornament */}
               <div
-                className={`absolute bottom-0 left-0 z-10 ${
-                  coverDragMode
-                    ? ornLeftDrag.className
-                    : 'pointer-events-none select-none'
-                }`}
+                className={`absolute bottom-0 left-0 ${ornLeftDrag.className}`}
                 style={ornLeftDrag.style}
                 onClick={ornLeftDrag.onClick}
                 onPointerDown={ornLeftDrag.onPointerDown}
@@ -2751,11 +2910,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
               {/* Bottom-Right Diagonal Geometric Ribbon Stripes */}
               <div
-                className={`absolute bottom-0 right-0 z-10 ${
-                  coverDragMode
-                    ? ornRightDrag.className
-                    : 'pointer-events-none select-none'
-                }`}
+                className={`absolute bottom-0 right-0 ${ornRightDrag.className}`}
                 style={ornRightDrag.style}
                 onClick={ornRightDrag.onClick}
                 onPointerDown={ornRightDrag.onPointerDown}
@@ -2797,7 +2952,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
           {/* Top & Center Content */}
           <div
-            className="relative z-10 flex flex-col items-center text-center"
+            className="relative flex flex-col items-center text-center"
             style={{ paddingTop: `${topPad}mm` }}
           >
             {/* Top Centered Dual Logos */}
@@ -2954,7 +3109,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
           {/* Bottom Institution & Contact Block */}
           <div
-            className={`relative z-20 text-center mx-auto px-3 py-1 ${footerDrag.className}`}
+            className={`relative text-center mx-auto px-3 py-1 ${footerDrag.className || 'z-10'}`}
             style={footerDrag.style}
             onClick={footerDrag.onClick}
             onPointerDown={footerDrag.onPointerDown}
@@ -3083,13 +3238,26 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
               <h3 className="font-bold text-[9.5pt]">IV. Ruang Lingkup Tugas</h3>
               <div className="pl-5">
                 <p className="mb-1">{sop.ruangLingkupIntro}</p>
-                <table className="w-full border-collapse border border-slate-900 text-[8.8pt] leading-snug mb-1.5">
+                <ResizablePrintTable
+                  tableId="sop_ruang_lingkup"
+                  config={draft}
+                  zoom={previewZoom}
+                  expectedCols={2}
+                  isSelected={selectedTableId === 'sop_ruang_lingkup'}
+                  showAllGuides={showTableGuides}
+                  onSelect={handleSelectTable}
+                  onChangeStyle={updateTableStyle}
+                  onResetStyle={resetTableStyle}
+                  onOpenManualSidebar={openManualTableSidebar}
+                  wrapperClassName="mb-1.5"
+                  tableClassName="border border-slate-900 leading-snug"
+                >
                   <thead>
                     <tr className="bg-slate-200">
-                      <th className="border border-slate-900 px-2 py-1 text-left w-[48mm] font-bold">
+                      <th className="border border-slate-900 text-left font-bold">
                         Kategori
                       </th>
-                      <th className="border border-slate-900 px-2 py-1 text-left font-bold">
+                      <th className="border border-slate-900 text-left font-bold">
                         Penjelasan Singkat
                       </th>
                     </tr>
@@ -3097,14 +3265,14 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   <tbody>
                     {sop.ruangLingkupTable.map(([kat, pen]) => (
                       <tr key={kat}>
-                        <td className="border border-slate-900 px-2 py-1 font-bold align-top">
+                        <td className="border border-slate-900 font-bold align-top">
                           {kat}
                         </td>
-                        <td className="border border-slate-900 px-2 py-1 align-top">{pen}</td>
+                        <td className="border border-slate-900 align-top">{pen}</td>
                       </tr>
                     ))}
                   </tbody>
-                </table>
+                </ResizablePrintTable>
 
                 <p className="font-bold text-[9.2pt] mb-0.5">Rincian Tupoksi Guru Wali:</p>
 
@@ -3179,19 +3347,31 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
                 <div>
                   <p className="font-bold mb-1">2. Pelaksanaan Tugas</p>
-                  <table className="w-full border-collapse border border-slate-900 text-[8.8pt] leading-snug">
+                  <ResizablePrintTable
+                    tableId="sop_prosedur"
+                    config={draft}
+                    zoom={previewZoom}
+                    expectedCols={4}
+                    isSelected={selectedTableId === 'sop_prosedur'}
+                    showAllGuides={showTableGuides}
+                    onSelect={handleSelectTable}
+                    onChangeStyle={updateTableStyle}
+                    onResetStyle={resetTableStyle}
+                    onOpenManualSidebar={openManualTableSidebar}
+                    tableClassName="border border-slate-900 leading-snug"
+                  >
                     <thead>
                       <tr className="bg-slate-200">
-                        <th className="border border-slate-900 px-1.5 py-1 text-center w-9 font-bold">
+                        <th className="border border-slate-900 text-center font-bold">
                           No
                         </th>
-                        <th className="border border-slate-900 px-2 py-1 text-left w-[48mm] font-bold">
+                        <th className="border border-slate-900 text-left font-bold">
                           Kegiatan
                         </th>
-                        <th className="border border-slate-900 px-2 py-1 text-left font-bold">
+                        <th className="border border-slate-900 text-left font-bold">
                           Penjelasan
                         </th>
-                        <th className="border border-slate-900 px-2 py-1 text-center w-[34mm] font-bold">
+                        <th className="border border-slate-900 text-center font-bold">
                           Waktu Pelaksanaan
                         </th>
                       </tr>
@@ -3199,16 +3379,16 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                     <tbody>
                       {sop.prosedurTable.map(([no, keg, pen, waktu]) => (
                         <tr key={no}>
-                          <td className="border border-slate-900 px-1.5 py-1 text-center align-middle">
+                          <td className="border border-slate-900 text-center align-middle">
                             {no}
                           </td>
-                          <td className="border border-slate-900 px-2 py-1 align-top">{keg}</td>
-                          <td className="border border-slate-900 px-2 py-1 align-top">{pen}</td>
-                          <td className="border border-slate-900 px-2 py-1 align-middle">{waktu}</td>
+                          <td className="border border-slate-900 align-top">{keg}</td>
+                          <td className="border border-slate-900 align-top">{pen}</td>
+                          <td className="border border-slate-900 align-middle">{waktu}</td>
                         </tr>
                       ))}
                     </tbody>
-                  </table>
+                  </ResizablePrintTable>
                 </div>
               </div>
             </div>
@@ -3284,32 +3464,44 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             </h2>
           </div>
 
-          <table className="w-full border-collapse border border-slate-900 text-[9pt] leading-snug">
+          <ResizablePrintTable
+            tableId="lampiran_a_identitas"
+            config={draft}
+            zoom={previewZoom}
+            expectedCols={4}
+            isSelected={selectedTableId === 'lampiran_a_identitas'}
+            showAllGuides={showTableGuides}
+            onSelect={handleSelectTable}
+            onChangeStyle={updateTableStyle}
+            onResetStyle={resetTableStyle}
+            onOpenManualSidebar={openManualTableSidebar}
+            tableClassName="border border-slate-900 leading-snug"
+          >
             <tbody>
               {dataA.identityRows.map(([label, val], idx) => (
                 <tr key={label}>
-                  <td className="border border-slate-900 px-2 py-[3px] w-[44mm] align-top">
+                  <td className="border border-slate-900 align-top">
                     {label}
                   </td>
-                  <td className="border border-slate-900 px-1 py-[3px] w-4 text-center align-top">
+                  <td className="border border-slate-900 text-center align-top">
                     :
                   </td>
                   {idx < 8 ? (
-                    <td className="border border-slate-900 px-2 py-[3px] align-top">{val}</td>
+                    <td className="border border-slate-900 align-top">{val}</td>
                   ) : (
-                    <td colSpan={2} className="border border-slate-900 px-2 py-[3px] align-top">
+                    <td colSpan={2} className="border border-slate-900 align-top">
                       {val}
                     </td>
                   )}
                   {idx === 0 && (
                     <td
                       rowSpan={8}
-                      className="border border-slate-900 w-[34mm] align-middle text-center p-1"
+                      className="border border-slate-900 align-middle text-center p-1"
                     >
                       <SmartPhoto
                         src={st.foto_url}
                         alt={`Foto ${st.nama_lengkap}`}
-                        className="w-[30mm] h-[40mm] mx-auto object-cover"
+                        className="max-w-full w-[30mm] h-[40mm] mx-auto object-cover"
                         fallback={
                           <span className="text-[9pt] font-bold text-slate-900">
                             Foto 4 × 6
@@ -3321,7 +3513,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 </tr>
               ))}
             </tbody>
-          </table>
+          </ResizablePrintTable>
 
           <div className="mt-2.5">
             <p className="text-[9pt] mb-1">{dataA.deskripsiPrompt}</p>
@@ -3332,15 +3524,27 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
           <div className="mt-2">
             <p className="text-[9pt] mb-1">{dataA.langkahPrompt}</p>
-            <table className="w-full border-collapse border border-slate-900 text-[9pt] leading-snug">
+            <ResizablePrintTable
+              tableId="lampiran_a_langkah"
+              config={draft}
+              zoom={previewZoom}
+              expectedCols={1}
+              isSelected={selectedTableId === 'lampiran_a_langkah'}
+              showAllGuides={showTableGuides}
+              onSelect={handleSelectTable}
+              onChangeStyle={updateTableStyle}
+              onResetStyle={resetTableStyle}
+              onOpenManualSidebar={openManualTableSidebar}
+              tableClassName="border border-slate-900 leading-snug"
+            >
               <tbody>
                 <tr>
-                  <td className="border border-slate-900 px-2.5 py-1.5 align-top whitespace-pre-line">
+                  <td className="border border-slate-900 align-top whitespace-pre-line">
                     <div className="min-h-[14mm]">{dataA.langkahPencapaian || '\u00A0'}</div>
                   </td>
                 </tr>
                 <tr>
-                  <td className="border border-slate-900 px-2.5 py-[4px] align-middle">
+                  <td className="border border-slate-900 align-middle">
                     <span>
                       {choices.map((c, idx) => {
                         const selected = dataA.rencanaLulus === c;
@@ -3364,7 +3568,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   </td>
                 </tr>
                 <tr>
-                  <td className="border border-slate-900 px-2.5 py-[4px] align-middle">
+                  <td className="border border-slate-900 align-middle">
                     Jika kuliah, program studi yang akan dipilih:{' '}
                     {dataA.prodiPilihan && (
                       <span className="font-semibold">{dataA.prodiPilihan}</span>
@@ -3372,7 +3576,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   </td>
                 </tr>
                 <tr>
-                  <td className="border border-slate-900 px-2.5 py-1.5 align-top">
+                  <td className="border border-slate-900 align-top">
                     <div>Catatan Khusus Siswa:</div>
                     <div className="mt-0.5 whitespace-pre-line min-h-[12mm]">
                       {dataA.catatanKhusus || '\u00A0'}
@@ -3380,7 +3584,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   </td>
                 </tr>
               </tbody>
-            </table>
+            </ResizablePrintTable>
           </div>
 
           {renderSignatureBlock(getOrientation('lampiran_a'), activeReportUser)}
@@ -3469,13 +3673,25 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
           </div>
 
           {isAllPeriods ? (
-            <table className="w-full border-collapse border border-slate-800 text-[8.2pt]">
+            <ResizablePrintTable
+              tableId="lampiran_b_rekap"
+              config={draft}
+              zoom={previewZoom}
+              expectedCols={2 + activePeriodes.length}
+              isSelected={selectedTableId === 'lampiran_b_rekap'}
+              showAllGuides={showTableGuides}
+              onSelect={handleSelectTable}
+              onChangeStyle={updateTableStyle}
+              onResetStyle={resetTableStyle}
+              onOpenManualSidebar={openManualTableSidebar}
+              tableClassName="border border-slate-800"
+            >
               <thead>
                 <tr className="bg-slate-100">
-                  <th className="border border-slate-800 px-2 py-1.5 w-7 text-center">No</th>
-                  <th className="border border-slate-800 px-2 py-1.5 w-32 text-left">Aspek</th>
+                  <th className="border border-slate-800 text-center">No</th>
+                  <th className="border border-slate-800 text-left">Aspek</th>
                   {activePeriodes.map((p) => (
-                    <th key={p.value} className="border border-slate-800 px-2 py-1.5 text-left">
+                    <th key={p.value} className="border border-slate-800 text-left">
                       <div>{p.value === '1 Tahun' ? '1 Tahun (12 Bln)' : p.label}</div>
                       {activeDummyBundle?.periodRanges[p.value] && (
                         <div className="text-[7.2pt] font-normal text-slate-600">
@@ -3489,10 +3705,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
               <tbody>
                 {aspectRows.map((row) => (
                   <tr key={row.no}>
-                    <td className="border border-slate-800 px-2 py-2 text-center align-top">
+                    <td className="border border-slate-800 text-center align-top">
                       {row.no}
                     </td>
-                    <td className="border border-slate-800 px-2 py-2 font-bold align-top">
+                    <td className="border border-slate-800 font-bold align-top">
                       {row.label}
                     </td>
                     {activePeriodes.map((p) => {
@@ -3500,7 +3716,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                       return (
                         <td
                           key={p.value}
-                          className="border border-slate-800 px-2 py-2 align-top leading-snug"
+                          className="border border-slate-800 align-top leading-snug"
                         >
                           {snap[row.key] || '-'}
                         </td>
@@ -3509,16 +3725,28 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResizablePrintTable>
           ) : (
-            <table className="w-full border-collapse border border-slate-800 text-[9.5pt]">
+            <ResizablePrintTable
+              tableId="lampiran_b_single"
+              config={draft}
+              zoom={previewZoom}
+              expectedCols={3}
+              isSelected={selectedTableId === 'lampiran_b_single'}
+              showAllGuides={showTableGuides}
+              onSelect={handleSelectTable}
+              onChangeStyle={updateTableStyle}
+              onResetStyle={resetTableStyle}
+              onOpenManualSidebar={openManualTableSidebar}
+              tableClassName="border border-slate-800"
+            >
               <thead>
                 <tr className="bg-slate-100">
-                  <th className="border border-slate-800 px-3 py-2 w-10 text-center">No</th>
-                  <th className="border border-slate-800 px-3 py-2 w-48 text-left">
+                  <th className="border border-slate-800 text-center">No</th>
+                  <th className="border border-slate-800 text-left">
                     Aspek Perkembangan
                   </th>
-                  <th className="border border-slate-800 px-3 py-2 text-left">
+                  <th className="border border-slate-800 text-left">
                     Catatan Capaian &amp; Pembinaan Guru Wali ({effectiveSinglePeriode})
                   </th>
                 </tr>
@@ -3526,19 +3754,19 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
               <tbody>
                 {aspectRows.map((row) => (
                   <tr key={row.no}>
-                    <td className="border border-slate-800 px-3 py-3 text-center align-top">
+                    <td className="border border-slate-800 text-center align-top">
                       {row.no}
                     </td>
-                    <td className="border border-slate-800 px-3 py-3 font-bold align-top">
+                    <td className="border border-slate-800 font-bold align-top">
                       {row.label}
                     </td>
-                    <td className="border border-slate-800 px-3 py-3 align-top leading-relaxed">
+                    <td className="border border-slate-800 align-top leading-relaxed">
                       {singleSnap?.[row.key] || '-'}
                     </td>
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </ResizablePrintTable>
           )}
 
           {renderSignatureBlock(getOrientation('lampiran_b'), activeReportUser)}
@@ -3584,15 +3812,27 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         </p>
       </div>
 
-      <table className="w-full border-collapse border border-slate-800 text-[9pt]">
+      <ResizablePrintTable
+        tableId="lampiran_c_rekap"
+        config={draft}
+        zoom={previewZoom}
+        expectedCols={6}
+        isSelected={selectedTableId === 'lampiran_c_rekap'}
+        showAllGuides={showTableGuides}
+        onSelect={handleSelectTable}
+        onChangeStyle={updateTableStyle}
+        onResetStyle={resetTableStyle}
+        onOpenManualSidebar={openManualTableSidebar}
+        tableClassName="border border-slate-800"
+      >
         <thead>
           <tr className="bg-slate-100">
-            <th className="border border-slate-800 px-2 py-1.5 w-8 text-center">No</th>
-            <th className="border border-slate-800 px-2 py-1.5 w-24 text-left">Tanggal / Sesi</th>
-            <th className="border border-slate-800 px-2 py-1.5 w-32 text-left">Murid &amp; Bidang</th>
-            <th className="border border-slate-800 px-2 py-1.5 text-left">Topik &amp; Uraian</th>
-            <th className="border border-slate-800 px-2 py-1.5 text-left">Tindak Lanjut</th>
-            <th className="border border-slate-800 px-2 py-1.5 w-20 text-center">Foto</th>
+            <th className="border border-slate-800 text-center">No</th>
+            <th className="border border-slate-800 text-left">Tanggal / Sesi</th>
+            <th className="border border-slate-800 text-left">Murid &amp; Bidang</th>
+            <th className="border border-slate-800 text-left">Topik &amp; Uraian</th>
+            <th className="border border-slate-800 text-left">Tindak Lanjut</th>
+            <th className="border border-slate-800 text-center">Foto</th>
           </tr>
         </thead>
         <tbody>
@@ -3603,30 +3843,30 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
               !activeSheetStudents.some((s) => (s.foto_url || '').trim() === (l.foto_url || '').trim());
             return (
             <tr key={l.id}>
-              <td className="border border-slate-800 px-2 py-1.5 text-center align-top">{idx + 1}</td>
-              <td className="border border-slate-800 px-2 py-1.5 align-top">
+              <td className="border border-slate-800 text-center align-top">{idx + 1}</td>
+              <td className="border border-slate-800 align-top">
                 {l.tanggal}
                 <br />
                 Sesi {l.sesi_ke}
               </td>
-              <td className="border border-slate-800 px-2 py-1.5 align-top">
+              <td className="border border-slate-800 align-top">
                 <strong>{l.student_name}</strong>
                 <br />
                 {l.kategori}
               </td>
-              <td className="border border-slate-800 px-2 py-1.5 align-top">
+              <td className="border border-slate-800 align-top">
                 <strong>{l.topik}</strong>
                 <p className="mt-0.5">{l.uraian}</p>
               </td>
-              <td className="border border-slate-800 px-2 py-1.5 align-top whitespace-pre-line">
+              <td className="border border-slate-800 align-top whitespace-pre-line">
                 {l.tindak_lanjut || '-'}
               </td>
-              <td className="border border-slate-800 px-1.5 py-1.5 text-center align-top">
+              <td className="border border-slate-800 text-center align-top">
                 {isDocPhoto ? (
                   <SmartPhoto
                     src={l.foto_url}
                     alt="Doc"
-                    className="w-16 h-12 object-cover mx-auto border border-slate-400"
+                    className="max-w-full w-16 h-12 object-cover mx-auto border border-slate-400"
                     fallback={<span>-</span>}
                   />
                 ) : (
@@ -3644,7 +3884,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             </tr>
           )}
         </tbody>
-      </table>
+      </ResizablePrintTable>
 
       {renderSignatureBlock(getOrientation('lampiran_c'), activeReportUser)}
     </div>
@@ -3687,18 +3927,30 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         </p>
       </div>
 
-      <table className="w-full border-collapse border border-slate-800 text-[9pt]">
+      <ResizablePrintTable
+        tableId="lampiran_d_hadir"
+        config={draft}
+        zoom={previewZoom}
+        expectedCols={4 + activeSessionCount}
+        isSelected={selectedTableId === 'lampiran_d_hadir'}
+        showAllGuides={showTableGuides}
+        onSelect={handleSelectTable}
+        onChangeStyle={updateTableStyle}
+        onResetStyle={resetTableStyle}
+        onOpenManualSidebar={openManualTableSidebar}
+        tableClassName="border border-slate-800"
+      >
         <thead>
           <tr className="bg-slate-100">
-            <th className="border border-slate-800 px-2 py-2 w-8 text-center">No</th>
-            <th className="border border-slate-800 px-2 py-2 text-left">Nama Murid</th>
-            <th className="border border-slate-800 px-2 py-2 w-20 text-left">Kelas</th>
+            <th className="border border-slate-800 text-center">No</th>
+            <th className="border border-slate-800 text-left">Nama Murid</th>
+            <th className="border border-slate-800 text-left">Kelas</th>
             {Array.from({ length: activeSessionCount }, (_, i) => (
-              <th key={i} className="border border-slate-800 px-1.5 py-2 w-7 text-center">
+              <th key={i} className="border border-slate-800 text-center">
                 {i + 1}
               </th>
             ))}
-            <th className="border border-slate-800 px-2 py-2 w-14 text-center">%</th>
+            <th className="border border-slate-800 text-center">%</th>
           </tr>
         </thead>
         <tbody>
@@ -3708,22 +3960,22 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             );
             return (
               <tr key={st.id}>
-                <td className="border border-slate-800 px-2 py-1.5 text-center">{idx + 1}</td>
-                <td className="border border-slate-800 px-2 py-1.5 font-semibold">{st.nama_lengkap}</td>
-                <td className="border border-slate-800 px-2 py-1.5">{st.kelas}</td>
+                <td className="border border-slate-800 text-center">{idx + 1}</td>
+                <td className="border border-slate-800 font-semibold">{st.nama_lengkap}</td>
+                <td className="border border-slate-800">{st.kelas}</td>
                 {sliced.map((hadir, i) => (
-                  <td key={i} className="border border-slate-800 px-1.5 py-1.5 text-center font-bold">
+                  <td key={i} className="border border-slate-800 text-center font-bold">
                     {hadir ? '✓' : '—'}
                   </td>
                 ))}
-                <td className="border border-slate-800 px-2 py-1.5 text-center font-bold">
+                <td className="border border-slate-800 text-center font-bold">
                   {calcAttendancePct(sliced)}%
                 </td>
               </tr>
             );
           })}
         </tbody>
-      </table>
+      </ResizablePrintTable>
 
       {activeDummyBundle && (
         <div className="mt-3 p-2 border border-slate-400 bg-slate-50 text-[8pt] leading-snug">
@@ -3807,58 +4059,70 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
         <p className="font-bold text-[9.5pt] mb-1">
           B. Formulir Data Detail Peserta Didik (Bagian A–F) — {st.nama_lengkap} ({st.kelas})
         </p>
-        <table className="w-full border-collapse border border-slate-800 text-[8.5pt]">
+        <ResizablePrintTable
+          tableId="lampiran_e_bk"
+          config={draft}
+          zoom={previewZoom}
+          expectedCols={2}
+          isSelected={selectedTableId === 'lampiran_e_bk'}
+          showAllGuides={showTableGuides}
+          onSelect={handleSelectTable}
+          onChangeStyle={updateTableStyle}
+          onResetStyle={resetTableStyle}
+          onOpenManualSidebar={openManualTableSidebar}
+          tableClassName="border border-slate-800"
+        >
           <tbody>
             <tr>
-              <td className="border border-slate-800 px-2 py-1 font-bold w-44 bg-slate-50">
+              <td className="border border-slate-800 font-bold bg-slate-50">
                 Bagian A (Identitas &amp; Keluarga)
               </td>
-              <td className="border border-slate-800 px-2 py-1">
+              <td className="border border-slate-800">
                 Anak ke-{st.bk_detail?.a7_anak_ke || '-'} dari {st.bk_detail?.a8_jumlah_saudara || '-'} bersaudara · Tinggal bersama: {st.bk_detail?.a10_tinggal_bersama || '-'} · Jarak: {st.bk_detail?.a11_jarak_rumah || '-'} ({st.bk_detail?.a12_transportasi || '-'}) · Kontak Darurat: {st.bk_detail?.a18_wali_kontak_darurat || '-'}
               </td>
             </tr>
             <tr>
-              <td className="border border-slate-800 px-2 py-1 font-bold bg-slate-50">
+              <td className="border border-slate-800 font-bold bg-slate-50">
                 Bagian B (Kesehatan Fisik &amp; Psikis)
               </td>
-              <td className="border border-slate-800 px-2 py-1">
+              <td className="border border-slate-800">
                 TB/BB: {st.bk_detail?.b_tinggi_berat || '-'} · Gol. Darah: {st.bk_detail?.b_golongan_darah || '-'} · Riwayat: {st.bk_detail?.b_riwayat_penyakit || '-'} · Psikis: {st.bk_detail?.b_kondisi_psikis || '-'}
               </td>
             </tr>
             <tr>
-              <td className="border border-slate-800 px-2 py-1 font-bold bg-slate-50">
+              <td className="border border-slate-800 font-bold bg-slate-50">
                 Bagian C (Akademik &amp; Belajar)
               </td>
-              <td className="border border-slate-800 px-2 py-1">
+              <td className="border border-slate-800">
                 Mapel Disukai: {st.bk_detail?.c_mapel_disukai || '-'} · Sulit: {st.bk_detail?.c_mapel_sulit || '-'} · Hambatan: {st.bk_detail?.c_hambatan_akademik || '-'} · Prestasi: {st.bk_detail?.c_prestasi_akademik || '-'}
               </td>
             </tr>
             <tr>
-              <td className="border border-slate-800 px-2 py-1 font-bold bg-slate-50">
+              <td className="border border-slate-800 font-bold bg-slate-50">
                 Bagian D (Pribadi &amp; Sosial)
               </td>
-              <td className="border border-slate-800 px-2 py-1">
+              <td className="border border-slate-800">
                 Kelebihan: {st.bk_detail?.d_sifat_kelebihan || '-'} · Organisasi: {st.bk_detail?.d_organisasi_ekskul || '-'} · Hubungan Sosial: {st.bk_detail?.d_hubungan_teman_sebaya || '-'}
               </td>
             </tr>
             <tr>
-              <td className="border border-slate-800 px-2 py-1 font-bold bg-slate-50">
+              <td className="border border-slate-800 font-bold bg-slate-50">
                 Bagian E (Karir &amp; Masa Depan)
               </td>
-              <td className="border border-slate-800 px-2 py-1">
+              <td className="border border-slate-800">
                 Cita-cita: {st.bk_detail?.e_cita_cita || '-'} · Rencana Lulus: {st.bk_detail?.e_rencana_setelah_lulus || '-'} · Pilihan Studi/Kerja: {st.bk_detail?.e_pilihan_studi_kerja || '-'}
               </td>
             </tr>
             <tr>
-              <td className="border border-slate-800 px-2 py-1 font-bold bg-slate-50">
+              <td className="border border-slate-800 font-bold bg-slate-50">
                 Bagian F (Harapan Layanan BK)
               </td>
-              <td className="border border-slate-800 px-2 py-1">
+              <td className="border border-slate-800">
                 Harapan: {st.bk_detail?.f_harapan_layanan_bk || '-'} · Topik Konseling: {st.bk_detail?.f_topik_konseling_diinginkan || '-'} · Kesediaan Ortu: {st.bk_detail?.f_kesediaan_orang_tua || '-'}
               </td>
             </tr>
           </tbody>
-        </table>
+        </ResizablePrintTable>
 
         {renderSignatureBlock(getOrientation('lampiran_e'), activeReportUser)}
       </div>
@@ -4612,6 +4876,20 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
             <button
               type="button"
+              onClick={() => setShowTableGuides((v) => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold cursor-pointer whitespace-nowrap ${
+                showTableGuides
+                  ? 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700'
+              }`}
+              title="Tampilkan garis tepi & batas kolom pada semua tabel agar mudah ditarik geser"
+            >
+              <Table2 className="w-3.5 h-3.5" />
+              <span>{showTableGuides ? 'Panduan Tabel: Aktif' : 'Atur Tabel'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() =>
                 setDraft((p) => ({
                   ...p,
@@ -5068,7 +5346,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
 
       {/* Split / Stacked Workspace */}
       <div
-        className={`grid gap-6 ${
+        className={`print-workspace-grid grid gap-6 ${
           showSettings && previewPos === 'side'
             ? 'grid-cols-1 xl:grid-cols-12 items-start'
             : 'grid-cols-1'
@@ -5142,6 +5420,30 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Quick Branding Recovery Banner when print_config fell back to default */}
+            {hasAppBrandingMismatch && (
+              <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-2">
+                <p className="text-[11px] font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+                  Pengaturan cetak saat ini memakai bawaan contoh ({draft.nama_sekolah}), sedangkan
+                  identitas sekolah tersimpan adalah{' '}
+                  <strong>{appConfig?.school_name || DEFAULT_APP_CONFIG.school_name}</strong>.
+                </p>
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => applyAppBrandingToPrint(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer disabled:opacity-60"
+                >
+                  {saving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
+                  <span>Pulihkan Logo &amp; Nama Sekolah</span>
+                </button>
+              </div>
+            )}
 
             {/* 1. Identitas Dokumen */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
@@ -6000,6 +6302,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                         COVER_ELEMENT_META.find((m) => m.key === activeKey) ??
                         COVER_ELEMENT_META[0];
                       const activeT = getCoverElTransform(activeKey);
+                      const bounds = getCoverElementBounds(activeKey);
                       return (
                         <div className="p-2.5 rounded-lg bg-white dark:bg-slate-900 border border-purple-200/80 dark:border-purple-800/60 space-y-2">
                           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -6033,8 +6336,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                                 <span>Geser Horizontal (X)</span>
                                 <input
                                   type="number"
-                                  min={-1400}
-                                  max={1400}
+                                  min={bounds.minX}
+                                  max={bounds.maxX}
                                   value={activeT.x}
                                   onChange={(e) =>
                                     updateCoverElTransform(activeKey, {
@@ -6046,10 +6349,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                               </div>
                               <input
                                 type="range"
-                                min={-1400}
-                                max={1400}
+                                min={bounds.minX}
+                                max={bounds.maxX}
                                 step={2}
-                                value={Math.max(-1400, Math.min(1400, activeT.x))}
+                                value={Math.max(bounds.minX, Math.min(bounds.maxX, activeT.x))}
                                 onChange={(e) =>
                                   updateCoverElTransform(activeKey, { x: Number(e.target.value) })
                                 }
@@ -6062,8 +6365,8 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                                 <span>Geser Vertikal (Y)</span>
                                 <input
                                   type="number"
-                                  min={-1400}
-                                  max={1400}
+                                  min={bounds.minY}
+                                  max={bounds.maxY}
                                   value={activeT.y}
                                   onChange={(e) =>
                                     updateCoverElTransform(activeKey, {
@@ -6075,10 +6378,10 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                               </div>
                               <input
                                 type="range"
-                                min={-1400}
-                                max={1400}
+                                min={bounds.minY}
+                                max={bounds.maxY}
                                 step={2}
-                                value={Math.max(-1400, Math.min(1400, activeT.y))}
+                                value={Math.max(bounds.minY, Math.min(bounds.maxY, activeT.y))}
                                 onChange={(e) =>
                                   updateCoverElTransform(activeKey, { y: Number(e.target.value) })
                                 }
@@ -6285,6 +6588,342 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
               )}
             </div>
 
+            {/* 3B. Ukuran Tabel & Lebar Kolom (Tarik Geser / Input Manual) */}
+            <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+              <button
+                type="button"
+                onClick={() => toggleSection('tabel')}
+                className="w-full flex items-center justify-between gap-2 px-3.5 py-2.5 bg-slate-50/70 dark:bg-slate-800/40 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 text-left cursor-pointer"
+              >
+                <div className="min-w-0">
+                  <h3 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                    <Table2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span>Ukuran Tabel &amp; Lebar Kolom (Tarik / Manual)</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                    {PRINT_TABLE_META.filter((m) => isTableStyleCustomized(draft, m.id)).length} tabel diubah · Klik tabel di pratinjau untuk tarik geser
+                  </p>
+                </div>
+                {openSections.tabel ? (
+                  <ChevronUp className="w-4 h-4 text-slate-500 shrink-0" />
+                ) : (
+                  <ChevronDown className="w-4 h-4 text-slate-500 shrink-0" />
+                )}
+              </button>
+              {openSections.tabel && (() => {
+                const activeMeta = getPrintTableMeta(sidebarTableId);
+                const activeSessCount = dummyEnabled && dummyBundle ? dummyBundle.sessionDates.length : 9;
+                const activePeriodList =
+                  dummyEnabled && dummyBundle
+                    ? EVALUASI_PERIODES.filter((p) => dummyBundle.includedPeriodes.includes(p.value))
+                    : EVALUASI_PERIODES;
+                const dynamicColCount =
+                  sidebarTableId === 'lampiran_d_hadir'
+                    ? 4 + activeSessCount
+                    : sidebarTableId === 'lampiran_b_rekap'
+                      ? 2 + activePeriodList.length
+                      : activeMeta.colLabels.length;
+                const dynamicColLabels: string[] =
+                  sidebarTableId === 'lampiran_d_hadir'
+                    ? [
+                        'No',
+                        'Nama Murid',
+                        'Kelas',
+                        ...Array.from({ length: activeSessCount }, (_, i) => `Sesi ${i + 1}`),
+                        '%',
+                      ]
+                    : sidebarTableId === 'lampiran_b_rekap'
+                      ? ['No', 'Aspek', ...activePeriodList.map((p) => p.shortLabel)]
+                      : activeMeta.colLabels;
+                const curTbl = resolveTableStyle(draft, sidebarTableId, dynamicColCount);
+                const isCurCustom = isTableStyleCustomized(draft, sidebarTableId);
+                const anyCustom = PRINT_TABLE_META.some((m) => isTableStyleCustomized(draft, m.id));
+
+                return (
+                  <div className="p-3.5 space-y-3 border-t border-slate-200 dark:border-slate-800">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-900/60 text-[11px] text-blue-900 dark:text-blue-200">
+                      <span>
+                        Arahkan kursor atau klik tabel di pratinjau F4 untuk menarik batas kolom, tepi kanan, atau tepi bawah secara langsung.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowTableGuides((v) => !v)}
+                        className={`px-2 py-1 rounded-lg text-[10.5px] font-bold cursor-pointer shrink-0 ${
+                          showTableGuides
+                            ? 'bg-blue-600 text-white'
+                            : 'bg-white dark:bg-slate-900 text-blue-700 dark:text-blue-300 border border-blue-300 dark:border-blue-700'
+                        }`}
+                      >
+                        {showTableGuides ? 'Sembunyikan Garis' : 'Tampilkan Semua Garis'}
+                      </button>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="block text-[11px] font-bold text-slate-700 dark:text-slate-200">
+                        Pilih Tabel yang Diatur Manual
+                      </label>
+                      <select
+                        value={sidebarTableId}
+                        onChange={(e) => {
+                          const nextId = e.target.value as PrintTableId;
+                          setSidebarTableId(nextId);
+                          setSelectedTableId(nextId);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      >
+                        {PRINT_TABLE_META.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.label}
+                            {isTableStyleCustomized(draft, m.id) ? ' (Diubah)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {/* Lebar Tabel % */}
+                      <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold">Lebar Tabel (%)</span>
+                          <input
+                            type="number"
+                            min={45}
+                            max={100}
+                            step={1}
+                            value={curTbl.widthPct}
+                            onChange={(e) =>
+                              updateTableStyle(sidebarTableId, {
+                                ...curTbl,
+                                widthPct: Math.min(100, Math.max(45, Math.round(Number(e.target.value) || 100))),
+                              })
+                            }
+                            className="w-14 px-1.5 py-0.5 rounded-md text-center text-[11px] font-mono-tabular bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={45}
+                          max={100}
+                          step={1}
+                          value={curTbl.widthPct}
+                          onChange={(e) =>
+                            updateTableStyle(sidebarTableId, {
+                              ...curTbl,
+                              widthPct: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-blue-600 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Ukuran Huruf pt */}
+                      <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold">Ukuran Huruf (pt)</span>
+                          <input
+                            type="number"
+                            min={6}
+                            max={14}
+                            step={0.2}
+                            value={curTbl.fontSizePt}
+                            onChange={(e) =>
+                              updateTableStyle(sidebarTableId, {
+                                ...curTbl,
+                                fontSizePt: Number(
+                                  Math.min(14, Math.max(6, Number(e.target.value) || activeMeta.defaults.fontSizePt)).toFixed(1)
+                                ),
+                              })
+                            }
+                            className="w-14 px-1.5 py-0.5 rounded-md text-center text-[11px] font-mono-tabular bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={6}
+                          max={14}
+                          step={0.2}
+                          value={curTbl.fontSizePt}
+                          onChange={(e) =>
+                            updateTableStyle(sidebarTableId, {
+                              ...curTbl,
+                              fontSizePt: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-blue-600 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Padding Sel px */}
+                      <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold">Spasi / Padding Sel (px)</span>
+                          <input
+                            type="number"
+                            min={1}
+                            max={18}
+                            step={1}
+                            value={curTbl.cellPadPx}
+                            onChange={(e) =>
+                              updateTableStyle(sidebarTableId, {
+                                ...curTbl,
+                                cellPadPx: Math.min(18, Math.max(1, Math.round(Number(e.target.value) || 4))),
+                              })
+                            }
+                            className="w-14 px-1.5 py-0.5 rounded-md text-center text-[11px] font-mono-tabular bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={18}
+                          step={1}
+                          value={curTbl.cellPadPx}
+                          onChange={(e) =>
+                            updateTableStyle(sidebarTableId, {
+                              ...curTbl,
+                              cellPadPx: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-blue-600 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Tinggi Minimal Baris px */}
+                      <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold">
+                            Tinggi Min. Baris {curTbl.minRowHeightPx === 0 ? '(Auto)' : '(px)'}
+                          </span>
+                          <input
+                            type="number"
+                            min={0}
+                            max={120}
+                            step={2}
+                            value={curTbl.minRowHeightPx}
+                            onChange={(e) =>
+                              updateTableStyle(sidebarTableId, {
+                                ...curTbl,
+                                minRowHeightPx: Math.min(120, Math.max(0, Math.round(Number(e.target.value) || 0))),
+                              })
+                            }
+                            className="w-14 px-1.5 py-0.5 rounded-md text-center text-[11px] font-mono-tabular bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={120}
+                          step={2}
+                          value={curTbl.minRowHeightPx}
+                          onChange={(e) =>
+                            updateTableStyle(sidebarTableId, {
+                              ...curTbl,
+                              minRowHeightPx: Number(e.target.value),
+                            })
+                          }
+                          className="w-full accent-blue-600 cursor-pointer"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Lebar Kolom Manual (%) */}
+                    {curTbl.colWidths.length > 1 && (
+                      <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold">
+                            Lebar Tiap Kolom (%) — Total 100%
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateTableStyle(sidebarTableId, {
+                                ...curTbl,
+                                colWidths: normalizeColWidthsSum(
+                                  curTbl.colWidths.map(() => 100 / curTbl.colWidths.length)
+                                ),
+                              })
+                            }
+                            className="px-2 py-0.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-[10.5px] font-semibold hover:bg-slate-100 cursor-pointer"
+                          >
+                            Ratakan Kolom
+                          </button>
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-56 overflow-y-auto pr-0.5">
+                          {curTbl.colWidths.map((wPct, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                            >
+                              <span className="text-[10.5px] font-semibold text-slate-700 dark:text-slate-200 truncate">
+                                {idx + 1}. {dynamicColLabels[idx] || `Kolom ${idx + 1}`}
+                              </span>
+                              <div className="inline-flex items-center gap-1 shrink-0">
+                                <input
+                                  type="number"
+                                  min={2.5}
+                                  max={90}
+                                  step={0.5}
+                                  value={Number(wPct.toFixed(1))}
+                                  onChange={(e) =>
+                                    updateManualColWidth(
+                                      sidebarTableId,
+                                      idx,
+                                      Number(e.target.value),
+                                      curTbl.colWidths.length
+                                    )
+                                  }
+                                  className="w-14 px-1 py-0.5 rounded text-center text-[11px] font-mono-tabular bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                                />
+                                <span className="text-[10px] text-slate-400">%</span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                      <div className="flex items-center gap-1.5">
+                        {isCurCustom && (
+                          <button
+                            type="button"
+                            onClick={() => resetTableStyle(sidebarTableId)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 text-[11px] font-semibold cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Reset Tabel Ini</span>
+                          </button>
+                        )}
+                        {anyCustom && (
+                          <button
+                            type="button"
+                            onClick={resetAllTableStyles}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 text-[11px] font-semibold hover:bg-slate-100 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            <span>Reset Semua</span>
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleSave}
+                        disabled={saving}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold cursor-pointer disabled:opacity-60 ${
+                          hasUnsavedChanges
+                            ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
+                            : 'bg-slate-100 dark:bg-slate-800 text-emerald-700 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-700'
+                        }`}
+                      >
+                        <Save className="w-3 h-3" />
+                        <span>{hasUnsavedChanges ? 'Simpan Ukuran Tabel' : 'Tersimpan'}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
             {/* 4. Logo Ganda */}
             <div className="rounded-xl border border-slate-200 dark:border-slate-800 overflow-hidden">
               <button
@@ -6310,6 +6949,23 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
               {openSections.logo && (
                 <div className="p-3.5 space-y-3 border-t border-slate-200 dark:border-slate-800">
                   <div className="flex flex-wrap items-center justify-end gap-2">
+                    {hasCustomAppLogo && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDraft((p) => ({
+                            ...p,
+                            logo_kiri: appConfig!.app_logo,
+                            logo_kanan: appConfig!.app_logo,
+                          }))
+                        }
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-[11px] font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 cursor-pointer"
+                        title="Gunakan logo sekolah yang tersimpan di Pengaturan Aplikasi"
+                      >
+                        <Sparkles className="w-3 h-3" />
+                        <span>Ambil Logo Sekolah</span>
+                      </button>
+                    )}
                     <button
                       type="button"
                       onClick={() => {
@@ -7567,6 +8223,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
             onClick={() => {
               if (Date.now() - justFinishedSigActionRef.current < 300) return;
               if (selectedSigRole) setSelectedSigRole(null);
+              if (selectedTableId) setSelectedTableId(null);
             }}
           >
             {renderPages()}

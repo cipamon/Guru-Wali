@@ -3,6 +3,7 @@ import { getAuth } from 'firebase/auth';
 import {
   initializeFirestore,
   doc,
+  getDoc,
   getDocFromServer,
   collection,
   setDoc,
@@ -27,6 +28,7 @@ import type {
   WcStudent,
   WcUser,
 } from '../types/waliconnect';
+import { sanitizeTableStyles } from './tableStyles';
 
 const app = initializeApp(firebaseConfig);
 export const db = initializeFirestore(
@@ -176,6 +178,56 @@ export const DEFAULT_COVER_CONFIG: CoverConfig = {
   elements: {},
 };
 
+export function getCoverElementBounds(_key: CoverElementKey): {
+  minX: number;
+  maxX: number;
+  minY: number;
+  maxY: number;
+} {
+  return { minX: -1100, maxX: 1100, minY: -1200, maxY: 1200 };
+}
+
+const VALID_COVER_ELEMENT_KEYS: CoverElementKey[] = [
+  'logos',
+  'title',
+  'divider',
+  'subtitle',
+  'badge',
+  'student_meta',
+  'footer',
+  'ornament_left',
+  'ornament_right',
+];
+
+export function normalizeCoverElementsMap(
+  rawElements: unknown
+): Partial<Record<CoverElementKey, CoverElementTransform>> {
+  const result: Partial<Record<CoverElementKey, CoverElementTransform>> = {};
+  if (!rawElements || typeof rawElements !== 'object') return result;
+  const rawMap = rawElements as Record<string, Partial<CoverElementTransform> | undefined>;
+
+  const numOr = (v: unknown, fb: number) => (typeof v === 'number' && Number.isFinite(v) ? v : fb);
+
+  for (const k of VALID_COVER_ELEMENT_KEYS) {
+    const tr = rawMap[k];
+    if (!tr || typeof tr !== 'object') continue;
+    const rawX = Math.round(numOr(tr.x, 0));
+    const rawY = Math.round(numOr(tr.y, 0));
+    const rawScale = Number(numOr(tr.scale, 1).toFixed(2));
+    const rawRotate = Math.round(numOr(tr.rotate, 0));
+
+    const bounds = getCoverElementBounds(k);
+    const x = Math.min(bounds.maxX, Math.max(bounds.minX, rawX));
+    const y = Math.min(bounds.maxY, Math.max(bounds.minY, rawY));
+    const scale = Math.min(4.0, Math.max(0.15, rawScale));
+    const rotate = Math.min(180, Math.max(-180, rawRotate));
+
+    result[k] = { x, y, scale, rotate };
+  }
+
+  return result;
+}
+
 export function resolveCoverConfig(config?: Partial<WcPrintConfig> | null): CoverConfig {
   const raw = (config?.cover_config || {}) as Partial<CoverConfig>;
   return {
@@ -184,7 +236,7 @@ export function resolveCoverConfig(config?: Partial<WcPrintConfig> | null): Cove
     divider_height: raw.divider_height ?? DEFAULT_COVER_CONFIG.divider_height,
     badge_width: raw.badge_width ?? DEFAULT_COVER_CONFIG.badge_width,
     footer_width: raw.footer_width ?? DEFAULT_COVER_CONFIG.footer_width,
-    elements: raw.elements && typeof raw.elements === 'object' ? raw.elements : {},
+    elements: normalizeCoverElementsMap(raw.elements),
     footer_lines:
       Array.isArray(raw.footer_lines) && raw.footer_lines.length > 0
         ? raw.footer_lines
@@ -1179,10 +1231,31 @@ export async function seedFullEcosystem(): Promise<void> {
   for (const a of demoAnnouncements) {
     batch.set(doc(db, COLLECTIONS.announcements, a.id), sanitizeAnnouncementForFirestore(a));
   }
-  batch.set(
-    doc(db, COLLECTIONS.settings, 'print_config'),
-    sanitizePrintConfigForFirestore(DEFAULT_PRINT_CONFIG)
-  );
+  const [existingPrintSnap, existingAppSnap] = await Promise.all([
+    getDoc(doc(db, COLLECTIONS.settings, 'print_config')),
+    getDoc(doc(db, COLLECTIONS.settings, 'app_config')),
+  ]);
+  if (!existingPrintSnap.exists()) {
+    const appData = existingAppSnap.exists()
+      ? (existingAppSnap.data() as Partial<WcAppConfig>)
+      : null;
+    const customLogo =
+      typeof appData?.app_logo === 'string' && appData.app_logo.trim()
+        ? appData.app_logo.trim()
+        : '';
+    const customSchool =
+      typeof appData?.school_name === 'string' && appData.school_name.trim()
+        ? appData.school_name.trim()
+        : '';
+    batch.set(
+      doc(db, COLLECTIONS.settings, 'print_config'),
+      sanitizePrintConfigForFirestore({
+        ...DEFAULT_PRINT_CONFIG,
+        ...(customLogo ? { logo_kiri: customLogo, logo_kanan: customLogo } : {}),
+        ...(customSchool ? { nama_sekolah: customSchool } : {}),
+      })
+    );
+  }
 
   try {
     await batch.commit();
@@ -1632,33 +1705,7 @@ export function sanitizePrintConfigForFirestore(cfg: WcPrintConfig): WcPrintConf
     ? cfg.cover_config
     : DEFAULT_COVER_CONFIG) as Partial<CoverConfig>;
 
-  const validElementKeys: CoverElementKey[] = [
-    'logos',
-    'title',
-    'divider',
-    'subtitle',
-    'badge',
-    'student_meta',
-    'footer',
-    'ornament_left',
-    'ornament_right',
-  ];
-  const cleanElements: Partial<Record<CoverElementKey, CoverElementTransform>> = {};
-  if (rawCover.elements && typeof rawCover.elements === 'object') {
-    for (const k of validElementKeys) {
-      const tr = (rawCover.elements as Record<string, unknown>)[k] as
-        | Partial<CoverElementTransform>
-        | undefined;
-      if (tr && typeof tr === 'object') {
-        cleanElements[k] = {
-          x: Math.min(1400, Math.max(-1400, Math.round(finiteOr(tr.x, 0)))),
-          y: Math.min(1400, Math.max(-1400, Math.round(finiteOr(tr.y, 0)))),
-          scale: Math.min(4.0, Math.max(0.15, Number(finiteOr(tr.scale, 1).toFixed(2)))),
-          rotate: Math.min(180, Math.max(-180, Math.round(finiteOr(tr.rotate, 0)))),
-        };
-      }
-    }
-  }
+  const cleanElements = normalizeCoverElementsMap(rawCover.elements);
 
   result.cover_config = {
     style: rawCover.style === 'classic_formal' ? 'classic_formal' : 'modern_ornament',
@@ -1711,6 +1758,11 @@ export function sanitizePrintConfigForFirestore(cfg: WcPrintConfig): WcPrintConf
     top_padding_mm: Math.min(50, Math.max(6, Math.round(finiteOr(rawCover.top_padding_mm, DEFAULT_COVER_CONFIG.top_padding_mm)))),
     elements: cleanElements,
   };
+
+  const cleanTableStyles = sanitizeTableStyles(cfg.table_styles);
+  if (cleanTableStyles) {
+    result.table_styles = cleanTableStyles;
+  }
 
   return result;
 }
