@@ -1112,25 +1112,37 @@ export const DashboardHome: React.FC<DashboardHomeProps> = ({
             </button>
           </div>
           <div className="divide-y divide-slate-100 dark:divide-slate-800 max-h-60 overflow-y-auto">
-            {users.map((u) => (
-              <div key={u.id} className="py-2.5 first:pt-0 last:pb-0 flex items-center gap-2.5">
-                <UserAvatar
-                  user={u}
-                  students={students}
-                  sizeClass="w-8 h-8"
-                  textClass="text-[10px]"
-                />
-                <div className="min-w-0 flex-1">
-                  <p className="text-xs font-bold text-[#1e1b3a] dark:text-white truncate">
-                    {u.nama}
-                  </p>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {u.role} · <span className="font-mono-tabular">{u.nip}</span>
-                  </p>
+            {[...users]
+              .sort((a, b) => {
+                const rank = (r: string) =>
+                  r === 'Admin' ? 0 : r === 'Guru Wali' ? 1 : r === 'Siswa' ? 2 : 3;
+                return rank(a.role) - rank(b.role) || a.nama.localeCompare(b.nama, 'id');
+              })
+              .slice(0, 25)
+              .map((u) => (
+                <div key={u.id} className="py-2.5 first:pt-0 last:pb-0 flex items-center gap-2.5">
+                  <UserAvatar
+                    user={u}
+                    students={students}
+                    sizeClass="w-8 h-8"
+                    textClass="text-[10px]"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-bold text-[#1e1b3a] dark:text-white truncate">
+                      {u.nama}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {u.role} · <span className="font-mono-tabular">{u.nip}</span>
+                    </p>
+                  </div>
                 </div>
-              </div>
-            ))}
+              ))}
           </div>
+          {users.length > 25 && (
+            <p className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-500 dark:text-slate-400">
+              Menampilkan 25 dari <strong>{users.length}</strong> akun · Lihat semua di Kelola
+            </p>
+          )}
         </div>
       </div>
 

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   UserPlus,
   Trash2,
@@ -15,6 +15,10 @@ import {
   GraduationCap,
   RefreshCw,
   CheckCircle2,
+  Search,
+  ChevronLeft,
+  ChevronRight,
+  Database,
 } from 'lucide-react';
 import { doc, setDoc, writeBatch } from 'firebase/firestore';
 import {
@@ -26,6 +30,12 @@ import {
   OperationType,
   sanitizeUserForFirestore,
 } from '../lib/firebase';
+import {
+  buildDapodikSyncPlan,
+  executeDapodikSyncToFirestore,
+  fetchBundledDapodikStudents,
+  type DapodikSyncProgress,
+} from '../lib/dapodikImport';
 import {
   downloadRecordsXlsTemplate,
   exportRecordsToPdf,
@@ -94,31 +104,69 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
   const scopedStudentIds = new Set(scopedStudents.map((s) => s.id));
 
   const [linkedStudentId, setLinkedStudentId] = useState(scopedStudents[0]?.id || '');
+  const [addStudentSearch, setAddStudentSearch] = useState('');
+  const [editStudentSearch, setEditStudentSearch] = useState('');
   const [busy, setBusy] = useState(false);
   const [roleFilter, setRoleFilter] = useState<'Semua' | UserRole>('Semua');
+  const [accountSearch, setAccountSearch] = useState('');
+  const [accountClassFilter, setAccountClassFilter] = useState('Semua');
+  const [accountPage, setAccountPage] = useState(1);
+  const ACCOUNTS_PER_PAGE = 30;
 
   const [editingUser, setEditingUser] = useState<WcUser | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState('');
 
+  const [linkPickerUser, setLinkPickerUser] = useState<WcUser | null>(null);
+  const [linkPickerSearch, setLinkPickerSearch] = useState('');
+
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [activatingStudents, setActivatingStudents] = useState(false);
+  const [syncingDapodik, setSyncingDapodik] = useState(false);
+  const [dapodikProgress, setDapodikProgress] = useState<DapodikSyncProgress | null>(null);
   const [studentActivationNotice, setStudentActivationNotice] = useState('');
   const [studentActivationError, setStudentActivationError] = useState('');
   const [notice, setNotice] = useState('');
   const [actionError, setActionError] = useState('');
 
-  const visibleUsers =
-    isAdmin || !anyPerwalianConfigured
-      ? users
-      : users.filter(
-          (u) =>
-            u.id === currentUser.id ||
-            u.role === 'Admin' ||
-            u.role === 'Guru Wali' ||
-            !u.linked_student_id ||
-            scopedStudentIds.has(u.linked_student_id)
-        );
+  const studentById = useMemo(() => {
+    const map = new Map<string, WcStudent>();
+    students.forEach((s) => map.set(s.id, s));
+    return map;
+  }, [students]);
+
+  const mentoredCountByGuruId = useMemo(() => {
+    const map = new Map<string, number>();
+    students.forEach((s) => {
+      if (s.guru_wali_id) {
+        map.set(s.guru_wali_id, (map.get(s.guru_wali_id) || 0) + 1);
+      }
+    });
+    return map;
+  }, [students]);
+
+  const classOptions = useMemo(() => {
+    const set = new Set<string>();
+    scopedStudents.forEach((s) => {
+      if (s.kelas) set.add(s.kelas);
+    });
+    return ['Semua', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [scopedStudents]);
+
+  const visibleUsers = useMemo(
+    () =>
+      isAdmin || !anyPerwalianConfigured
+        ? users
+        : users.filter(
+            (u) =>
+              u.id === currentUser.id ||
+              u.role === 'Admin' ||
+              u.role === 'Guru Wali' ||
+              !u.linked_student_id ||
+              scopedStudentIds.has(u.linked_student_id)
+          ),
+    [isAdmin, anyPerwalianConfigured, users, currentUser.id, scopedStudentIds]
+  );
 
   const canModifyAccount = (target: WcUser) => {
     if (isAdmin) return true;
@@ -128,14 +176,45 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     return !target.linked_student_id || scopedStudentIds.has(target.linked_student_id);
   };
 
-  const filteredUsers =
-    roleFilter === 'Semua' ? visibleUsers : visibleUsers.filter((u) => u.role === roleFilter);
+  const filteredUsers = useMemo(() => {
+    const q = accountSearch.trim().toLowerCase();
+    return visibleUsers.filter((u) => {
+      if (roleFilter !== 'Semua' && u.role !== roleFilter) return false;
+      const linked = u.linked_student_id ? studentById.get(u.linked_student_id) : undefined;
+      if (accountClassFilter !== 'Semua') {
+        if (!linked || linked.kelas !== accountClassFilter) return false;
+      }
+      if (q) {
+        const hitUser =
+          u.nama.toLowerCase().includes(q) ||
+          u.nip.toLowerCase().includes(q) ||
+          (u.jabatan || '').toLowerCase().includes(q) ||
+          u.role.toLowerCase().includes(q);
+        const hitStudent =
+          linked &&
+          (linked.nama_lengkap.toLowerCase().includes(q) ||
+            linked.nis.toLowerCase().includes(q) ||
+            linked.kelas.toLowerCase().includes(q));
+        if (!hitUser && !hitStudent) return false;
+      }
+      return true;
+    });
+  }, [visibleUsers, roleFilter, accountClassFilter, accountSearch, studentById]);
+
+  const totalAccountPages = Math.max(1, Math.ceil(filteredUsers.length / ACCOUNTS_PER_PAGE));
+  const safeAccountPage = Math.min(accountPage, totalAccountPages);
+  const paginatedUsers = useMemo(() => {
+    const start = (safeAccountPage - 1) * ACCOUNTS_PER_PAGE;
+    return filteredUsers.slice(start, start + ACCOUNTS_PER_PAGE);
+  }, [filteredUsers, safeAccountPage]);
+
   const allIds = filteredUsers.map((u) => u.id);
-  const activeChecked = checkedIds.filter((id) => allIds.includes(id));
+  const activeCheckedSet = new Set(checkedIds);
+  const activeChecked = allIds.filter((id) => activeCheckedSet.has(id));
   const allSelected = allIds.length > 0 && activeChecked.length === allIds.length;
   const targetUsers =
     activeChecked.length > 0
-      ? filteredUsers.filter((u) => activeChecked.includes(u.id))
+      ? filteredUsers.filter((u) => activeCheckedSet.has(u.id))
       : filteredUsers;
 
   const toggleSelect = (id: string) => {
@@ -154,7 +233,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
 
   const getStudentLabel = (studentId?: string) => {
     if (!studentId) return '-';
-    const st = students.find((s) => s.id === studentId);
+    const st = studentById.get(studentId);
     return st ? `${st.nama_lengkap} (${st.kelas})` : studentId;
   };
 
@@ -561,33 +640,125 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
       getStudentLabel(u.linked_student_id),
     ]);
 
-  const studentsMissingAccount = scopedStudents.filter((st) => {
-    const hasStudentAcc = Boolean(findStudentSiswaAccount(st, users));
-    const hasParentAcc = users.some(
-      (u) => u.role === 'Orang Tua' && u.linked_student_id === st.id
-    );
-    return !hasStudentAcc || !hasParentAcc;
-  });
+  const siswaAccountByStudentId = useMemo(() => {
+    const map = new Map<string, WcUser>();
+    users.forEach((u) => {
+      if (u.role === 'Siswa' && u.linked_student_id && !map.has(u.linked_student_id)) {
+        map.set(u.linked_student_id, u);
+      }
+    });
+    return map;
+  }, [users]);
 
-  const eligibleStudents = scopedStudents.filter(
-    (st) => Boolean((st.nis || '').trim()) && Boolean((st.nisn || '').trim())
+  const ortuAccountByStudentId = useMemo(() => {
+    const map = new Map<string, WcUser>();
+    users.forEach((u) => {
+      if (u.role === 'Orang Tua' && u.linked_student_id && !map.has(u.linked_student_id)) {
+        map.set(u.linked_student_id, u);
+      }
+    });
+    return map;
+  }, [users]);
+
+  const studentsMissingAccount = useMemo(
+    () =>
+      scopedStudents.filter(
+        (st) =>
+          (!siswaAccountByStudentId.has(st.id) && !findStudentSiswaAccount(st, users)) ||
+          !ortuAccountByStudentId.has(st.id)
+      ),
+    [scopedStudents, siswaAccountByStudentId, ortuAccountByStudentId, users]
+  );
+
+  const eligibleStudents = useMemo(
+    () =>
+      scopedStudents.filter(
+        (st) => Boolean((st.nis || '').trim()) && Boolean((st.nisn || '').trim())
+      ),
+    [scopedStudents]
   );
   const missingNisOrNisnCount = scopedStudents.length - eligibleStudents.length;
-  const notActivatedStudents = eligibleStudents.filter(
-    (st) => !findStudentSiswaAccount(st, users)
+  const notActivatedStudents = useMemo(
+    () =>
+      eligibleStudents.filter(
+        (st) => !siswaAccountByStudentId.has(st.id) && !findStudentSiswaAccount(st, users)
+      ),
+    [eligibleStudents, siswaAccountByStudentId, users]
   );
-  const outOfSyncSiswaStudents = eligibleStudents.filter((st) => {
-    const existing = findStudentSiswaAccount(st, users);
-    if (!existing) return false;
-    return (
-      existing.nip.trim() !== (st.nis || '').trim() ||
-      existing.password !== (st.nisn || '').trim() ||
-      existing.linked_student_id !== st.id ||
-      existing.nama.trim() !== (st.nama_lengkap || '').trim()
-    );
-  });
+  const outOfSyncSiswaStudents = useMemo(
+    () =>
+      eligibleStudents.filter((st) => {
+        const existing = siswaAccountByStudentId.get(st.id) || findStudentSiswaAccount(st, users);
+        if (!existing) return false;
+        return (
+          existing.nip.trim() !== (st.nis || '').trim() ||
+          existing.password !== (st.nisn || '').trim() ||
+          existing.linked_student_id !== st.id ||
+          existing.nama.trim() !== (st.nama_lengkap || '').trim()
+        );
+      }),
+    [eligibleStudents, siswaAccountByStudentId, users]
+  );
   const activeSyncedStudentsCount =
     eligibleStudents.length - notActivatedStudents.length - outOfSyncSiswaStudents.length;
+  const activeOrtuCount = useMemo(
+    () => scopedStudents.filter((st) => ortuAccountByStudentId.has(st.id)).length,
+    [scopedStudents, ortuAccountByStudentId]
+  );
+
+  const filteredAddStudents = useMemo(() => {
+    const q = addStudentSearch.trim().toLowerCase();
+    const list = !q
+      ? scopedStudents
+      : scopedStudents.filter(
+          (s) =>
+            s.nama_lengkap.toLowerCase().includes(q) ||
+            s.kelas.toLowerCase().includes(q) ||
+            s.nis.toLowerCase().includes(q)
+        );
+    const slice = list.slice(0, 60);
+    if (linkedStudentId && !slice.some((s) => s.id === linkedStudentId)) {
+      const selected = studentById.get(linkedStudentId);
+      if (selected) return [selected, ...slice];
+    }
+    return slice;
+  }, [scopedStudents, addStudentSearch, linkedStudentId, studentById]);
+
+  const filteredEditStudents = useMemo(() => {
+    if (!editingUser) return [];
+    const q = editStudentSearch.trim().toLowerCase();
+    const list = !q
+      ? scopedStudents
+      : scopedStudents.filter(
+          (s) =>
+            s.nama_lengkap.toLowerCase().includes(q) ||
+            s.kelas.toLowerCase().includes(q) ||
+            s.nis.toLowerCase().includes(q)
+        );
+    const slice = list.slice(0, 60);
+    if (
+      editingUser.linked_student_id &&
+      !slice.some((s) => s.id === editingUser.linked_student_id)
+    ) {
+      const selected = studentById.get(editingUser.linked_student_id);
+      if (selected) return [selected, ...slice];
+    }
+    return slice;
+  }, [scopedStudents, editStudentSearch, editingUser, studentById]);
+
+  const filteredLinkPickerStudents = useMemo(() => {
+    const q = linkPickerSearch.trim().toLowerCase();
+    const list = !q
+      ? scopedStudents
+      : scopedStudents.filter(
+          (s) =>
+            s.nama_lengkap.toLowerCase().includes(q) ||
+            s.kelas.toLowerCase().includes(q) ||
+            s.nis.toLowerCase().includes(q) ||
+            (s.nisn || '').toLowerCase().includes(q)
+        );
+    return list.slice(0, 50);
+  }, [scopedStudents, linkPickerSearch]);
 
   const handleBulkActivateStudents = async (syncExisting: boolean) => {
     if (!canManage) return;
@@ -640,6 +811,37 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
     }
   };
 
+  const handleSyncBundledDapodik = async () => {
+    if (!canManage) return;
+    setStudentActivationError('');
+    setStudentActivationNotice('');
+    setActionError('');
+    setNotice('');
+    setSyncingDapodik(true);
+    setDapodikProgress(null);
+    try {
+      const parsed = await fetchBundledDapodikStudents();
+      const plan = buildDapodikSyncPlan(parsed, students, users);
+      if (plan.totalWrites === 0) {
+        setStudentActivationNotice(
+          `Seluruh ${plan.parsedCount} data murid SMA Negeri 1 Kudus beserta akun Siswa & Orang Tua sudah lengkap dan sinkron.`
+        );
+        return;
+      }
+      await executeDapodikSyncToFirestore(plan, (prog) => setDapodikProgress(prog));
+      const summaryMsg = `Sinkronisasi Dapodik selesai (${plan.parsedCount} murid): ${plan.studentCreatedCount} murid baru, ${plan.studentUpdatedCount} murid diperbarui, ${plan.siswaCreatedCount + plan.siswaUpdatedCount} akun Siswa & ${plan.ortuCreatedCount + plan.ortuUpdatedCount} akun Orang Tua disesuaikan.`;
+      setStudentActivationNotice(summaryMsg);
+      setNotice(summaryMsg);
+    } catch (err) {
+      setStudentActivationError(
+        err instanceof Error ? err.message : 'Gagal menyinkronkan dataset Dapodik.'
+      );
+    } finally {
+      setSyncingDapodik(false);
+      setDapodikProgress(null);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {focusMode !== 'add_only' && (
@@ -666,7 +868,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
             <div className="flex flex-wrap items-center gap-2 shrink-0">
               <button
                 type="button"
-                disabled={activatingStudents || eligibleStudents.length === 0}
+                disabled={activatingStudents || syncingDapodik || eligibleStudents.length === 0}
                 onClick={() => handleBulkActivateStudents(false)}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
               >
@@ -685,12 +887,32 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               {outOfSyncSiswaStudents.length > 0 && (
                 <button
                   type="button"
-                  disabled={activatingStudents}
+                  disabled={activatingStudents || syncingDapodik}
                   onClick={() => handleBulkActivateStudents(true)}
                   className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 hover:bg-amber-100 dark:hover:bg-amber-900/60 text-amber-800 dark:text-amber-200 border border-amber-200 dark:border-amber-800 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Sinkronkan {outOfSyncSiswaStudents.length} Akun ke NIS &amp; NISN</span>
+                </button>
+              )}
+
+              {isAdmin && (
+                <button
+                  type="button"
+                  disabled={syncingDapodik || activatingStudents}
+                  onClick={handleSyncBundledDapodik}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  {syncingDapodik ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Database className="w-3.5 h-3.5" />
+                  )}
+                  <span>
+                    {syncingDapodik && dapodikProgress
+                      ? `Menyinkronkan (${dapodikProgress.completedWrites}/${dapodikProgress.totalWrites})...`
+                      : 'Sinkronkan Dapodik + Akun Ortu/Siswa'}
+                  </span>
                 </button>
               )}
             </div>
@@ -704,9 +926,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               </p>
             </div>
             <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-800/60">
-              <p className="text-[11px] text-emerald-700 dark:text-emerald-300">Aktif (NIS &amp; NISN)</p>
+              <p className="text-[11px] text-emerald-700 dark:text-emerald-300">Akun Siswa / Ortu Aktif</p>
               <p className="text-base font-extrabold text-emerald-700 dark:text-emerald-300 font-mono-tabular">
-                {activeSyncedStudentsCount}
+                {activeSyncedStudentsCount} <span className="text-[11px] font-medium">/ {activeOrtuCount} Ortu</span>
               </p>
             </div>
             <div className="px-3.5 py-2.5 rounded-xl bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-800/60">
@@ -813,23 +1035,34 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 ? 'Tautan Murid (Khusus Orang Tua / Siswa)'
                 : 'Tautkan Murid'}
             </label>
-            <select
-              disabled={role === 'Guru Wali' || role === 'Admin'}
-              value={role === 'Guru Wali' || role === 'Admin' ? '' : linkedStudentId}
-              onChange={(e) => setLinkedStudentId(e.target.value)}
-              className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-60"
-            >
-              <option value="">
-                {role === 'Guru Wali' || role === 'Admin'
-                  ? '-- Ditetapkan via Panel Perwalian --'
-                  : '-- Tidak Tertaut --'}
-              </option>
-              {scopedStudents.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.nama_lengkap} ({s.kelas})
+            <div className="space-y-1.5">
+              {scopedStudents.length > 40 && role !== 'Guru Wali' && role !== 'Admin' && (
+                <input
+                  type="text"
+                  value={addStudentSearch}
+                  onChange={(e) => setAddStudentSearch(e.target.value)}
+                  placeholder="Filter nama / kelas / NIS murid..."
+                  className="w-full px-3 py-1.5 rounded-lg text-[11px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                />
+              )}
+              <select
+                disabled={role === 'Guru Wali' || role === 'Admin'}
+                value={role === 'Guru Wali' || role === 'Admin' ? '' : linkedStudentId}
+                onChange={(e) => setLinkedStudentId(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 disabled:opacity-60"
+              >
+                <option value="">
+                  {role === 'Guru Wali' || role === 'Admin'
+                    ? '-- Ditetapkan via Panel Perwalian --'
+                    : '-- Tidak Tertaut --'}
                 </option>
-              ))}
-            </select>
+                {filteredAddStudents.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.nama_lengkap} ({s.kelas} · NIS {s.nis})
+                  </option>
+                ))}
+              </select>
+            </div>
           </div>
 
           <div>
@@ -954,7 +1187,10 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 <button
                   key={r}
                   type="button"
-                  onClick={() => setRoleFilter(r)}
+                  onClick={() => {
+                    setRoleFilter(r);
+                    setAccountPage(1);
+                  }}
                   className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold cursor-pointer ${
                     roleFilter === r
                       ? 'bg-white dark:bg-slate-900 text-blue-600 dark:text-blue-400 shadow-xs'
@@ -965,6 +1201,48 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 </button>
               ))}
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="relative sm:col-span-2">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={accountSearch}
+                onChange={(e) => {
+                  setAccountSearch(e.target.value);
+                  setAccountPage(1);
+                }}
+                placeholder="Cari nama akun, NIP/NIS/ortu-ID, atau nama murid tertaut..."
+                className="w-full pl-8 pr-8 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+              />
+              {accountSearch && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAccountSearch('');
+                    setAccountPage(1);
+                  }}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+            <select
+              value={accountClassFilter}
+              onChange={(e) => {
+                setAccountClassFilter(e.target.value);
+                setAccountPage(1);
+              }}
+              className="px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+            >
+              {classOptions.map((c) => (
+                <option key={c} value={c}>
+                  {c === 'Semua' ? 'Semua Kelas Murid' : `Kelas ${c}`}
+                </option>
+              ))}
+            </select>
           </div>
 
           <DataActionsBar
@@ -1061,8 +1339,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {filteredUsers.map((u) => {
-                const isChecked = activeChecked.includes(u.id);
+              {paginatedUsers.map((u) => {
+                const isChecked = activeCheckedSet.has(u.id);
+                const linkedSt = u.linked_student_id ? studentById.get(u.linked_student_id) : undefined;
                 return (
                   <tr
                     key={u.id}
@@ -1118,22 +1397,28 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     <td className="py-3 px-4">
                       {u.role === 'Guru Wali' || u.role === 'Admin' ? (
                         <span className="inline-flex items-center px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 text-[11px] font-medium">
-                          Perwalian: {students.filter((s) => s.guru_wali_id === u.id).length} murid
+                          Perwalian: {mentoredCountByGuruId.get(u.id) || 0} murid
                         </span>
                       ) : (
-                        <select
-                          disabled={!canModifyAccount(u)}
-                          value={u.linked_student_id || ''}
-                          onChange={(e) => handleUpdateLink(u.id, e.target.value)}
-                          className="px-2.5 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-xs disabled:opacity-60"
-                        >
-                          <option value="">-- Tidak Tertaut --</option>
-                          {scopedStudents.map((s) => (
-                            <option key={s.id} value={s.id}>
-                              {s.nama_lengkap} ({s.kelas})
-                            </option>
-                          ))}
-                        </select>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-xs text-slate-700 dark:text-slate-200 truncate max-w-[220px]">
+                            {linkedSt
+                              ? `${linkedSt.nama_lengkap} (${linkedSt.kelas})`
+                              : '-- Tidak Tertaut --'}
+                          </span>
+                          {canModifyAccount(u) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setLinkPickerSearch('');
+                                setLinkPickerUser(u);
+                              }}
+                              className="px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-50 dark:hover:bg-blue-950/50 text-blue-600 dark:text-blue-400 border border-slate-200 dark:border-slate-700 text-[10.5px] font-semibold cursor-pointer"
+                            >
+                              {linkedSt ? 'Ubah' : 'Tautkan'}
+                            </button>
+                          )}
+                        </div>
                       )}
                     </td>
                     <td className="py-3 px-4 text-right whitespace-nowrap">
@@ -1143,6 +1428,7 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                             type="button"
                             onClick={() => {
                               setEditError('');
+                              setEditStudentSearch('');
                               setEditingUser({ ...u });
                             }}
                             className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 cursor-pointer"
@@ -1166,9 +1452,49 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                   </tr>
                 );
               })}
+              {paginatedUsers.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-slate-500">
+                    Tidak ada akun yang sesuai filter pencarian.
+                  </td>
+                </tr>
+              )}
             </tbody>
           </table>
         </div>
+
+        {totalAccountPages > 1 && (
+          <div className="px-6 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <span>
+              Menampilkan {(safeAccountPage - 1) * ACCOUNTS_PER_PAGE + 1}–
+              {Math.min(safeAccountPage * ACCOUNTS_PER_PAGE, filteredUsers.length)} dari{' '}
+              <strong>{filteredUsers.length}</strong> akun
+            </span>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safeAccountPage <= 1}
+                onClick={() => setAccountPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Sebelumnya</span>
+              </button>
+              <span className="px-2 font-mono-tabular font-semibold">
+                Hal {safeAccountPage} / {totalAccountPages}
+              </span>
+              <button
+                type="button"
+                disabled={safeAccountPage >= totalAccountPages}
+                onClick={() => setAccountPage((p) => Math.min(totalAccountPages, p + 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                <span>Berikutnya</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Modal Edit Akun */}
@@ -1337,8 +1663,17 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
               )}
 
               {editingUser.role !== 'Guru Wali' && editingUser.role !== 'Admin' && (
-                <div>
-                  <label className="block text-xs font-semibold mb-1">Murid Tertaut</label>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-semibold">Murid Tertaut</label>
+                  {scopedStudents.length > 40 && (
+                    <input
+                      type="text"
+                      value={editStudentSearch}
+                      onChange={(e) => setEditStudentSearch(e.target.value)}
+                      placeholder="Filter nama / kelas / NIS murid..."
+                      className="w-full px-3 py-1.5 rounded-lg text-[11px] bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                    />
+                  )}
                   <select
                     value={editingUser.linked_student_id || ''}
                     onChange={(e) =>
@@ -1347,9 +1682,9 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                     className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                   >
                     <option value="">-- Tidak Tertaut --</option>
-                    {scopedStudents.map((s) => (
+                    {filteredEditStudents.map((s) => (
                       <option key={s.id} value={s.id}>
-                        {s.nama_lengkap} ({s.kelas})
+                        {s.nama_lengkap} ({s.kelas} · NIS {s.nis})
                       </option>
                     ))}
                   </select>
@@ -1374,6 +1709,91 @@ export const AccountsView: React.FC<AccountsViewProps> = ({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Modal Tautkan Murid (Searchable) */}
+      {linkPickerUser && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setLinkPickerUser(null)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-md shadow-xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 dark:border-slate-800">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                  Tautkan Murid untuk {linkPickerUser.nama}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {linkPickerUser.role} · {linkPickerUser.nip}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLinkPickerUser(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 space-y-3">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={linkPickerSearch}
+                  onChange={(e) => setLinkPickerSearch(e.target.value)}
+                  placeholder="Ketik nama, kelas, NIS, atau NISN..."
+                  className="w-full pl-8 pr-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                />
+              </div>
+
+              <div className="max-h-64 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    await handleUpdateLink(linkPickerUser.id, '');
+                    setLinkPickerUser(null);
+                  }}
+                  className="w-full px-3 py-2 text-left text-xs font-semibold text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 cursor-pointer"
+                >
+                  -- Lepas Tautan Murid --
+                </button>
+                {filteredLinkPickerStudents.map((s) => (
+                  <button
+                    key={s.id}
+                    type="button"
+                    onClick={async () => {
+                      await handleUpdateLink(linkPickerUser.id, s.id);
+                      setLinkPickerUser(null);
+                    }}
+                    className={`w-full px-3 py-2 text-left text-xs hover:bg-slate-50 dark:hover:bg-slate-800/60 cursor-pointer ${
+                      linkPickerUser.linked_student_id === s.id
+                        ? 'bg-blue-50 dark:bg-blue-950/40 font-bold text-blue-700 dark:text-blue-300'
+                        : ''
+                    }`}
+                  >
+                    <div>{s.nama_lengkap}</div>
+                    <div className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                      {s.kelas} · NIS {s.nis} · NISN {s.nisn || '-'}
+                    </div>
+                  </button>
+                ))}
+                {filteredLinkPickerStudents.length === 0 && (
+                  <div className="py-6 text-center text-xs text-slate-500">
+                    Murid tidak ditemukan.
+                  </div>
+                )}
+              </div>
+            </div>
           </div>
         </div>
       )}

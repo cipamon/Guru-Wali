@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import * as XLSX from 'xlsx';
 import {
   LayoutGrid,
   Table2,
@@ -17,6 +18,8 @@ import {
   Square,
   Lock,
   Unlock,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { doc, getDocs, query, setDoc, where, writeBatch } from 'firebase/firestore';
 import {
@@ -32,6 +35,12 @@ import {
   sanitizeStudentForFirestore,
   sanitizeUserForFirestore,
 } from '../lib/firebase';
+import {
+  buildDapodikSyncPlan,
+  executeDapodikSyncToFirestore,
+  isDapodikAoa,
+  parseDapodikAoa,
+} from '../lib/dapodikImport';
 import {
   calcAttendancePct,
   compressImageFile,
@@ -78,31 +87,59 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
   const isOrangTua = role === 'Orang Tua';
   const guruWaliUsers = users.filter((u) => u.role === 'Guru Wali' || u.role === 'Admin');
 
-  const visibleStudents = isStaff
-    ? students.filter((s) => {
-        if (!searchQuery.trim()) return true;
-        const q = searchQuery.toLowerCase();
-        return (
-          s.nama_lengkap.toLowerCase().includes(q) ||
-          s.kelas.toLowerCase().includes(q) ||
-          s.nis.toLowerCase().includes(q) ||
-          (s.nisn || '').toLowerCase().includes(q) ||
-          (s.no_absen || '').toLowerCase().includes(q) ||
-          (s.wali_kelas || '').toLowerCase().includes(q) ||
-          (s.guru_wali_nama || '').toLowerCase().includes(q) ||
-          (s.guru_bk || '').toLowerCase().includes(q) ||
-          (s.status_siswa || '').toLowerCase().includes(q)
-        );
-      })
-    : students.filter((s) =>
-        linkedStudentId
-          ? s.id === linkedStudentId
-          : isSiswa && currentUser
-            ? s.nis.trim().toLowerCase() === currentUser.nip.trim().toLowerCase()
-            : false
-      );
+  const [classFilter, setClassFilter] = useState('Semua');
+  const [page, setPage] = useState(1);
+
+  const classOptions = useMemo(() => {
+    const set = new Set<string>();
+    students.forEach((s) => {
+      if (s.kelas) set.add(s.kelas);
+    });
+    return ['Semua', ...Array.from(set).sort((a, b) => a.localeCompare(b))];
+  }, [students]);
+
+  const visibleStudents = useMemo(
+    () =>
+      isStaff
+        ? students.filter((s) => {
+            if (classFilter !== 'Semua' && s.kelas !== classFilter) return false;
+            if (!searchQuery.trim()) return true;
+            const q = searchQuery.toLowerCase();
+            return (
+              s.nama_lengkap.toLowerCase().includes(q) ||
+              s.kelas.toLowerCase().includes(q) ||
+              s.nis.toLowerCase().includes(q) ||
+              (s.nisn || '').toLowerCase().includes(q) ||
+              (s.no_absen || '').toLowerCase().includes(q) ||
+              (s.wali_kelas || '').toLowerCase().includes(q) ||
+              (s.guru_wali_nama || '').toLowerCase().includes(q) ||
+              (s.guru_bk || '').toLowerCase().includes(q) ||
+              (s.status_siswa || '').toLowerCase().includes(q)
+            );
+          })
+        : students.filter((s) =>
+            linkedStudentId
+              ? s.id === linkedStudentId
+              : isSiswa && currentUser
+                ? s.nis.trim().toLowerCase() === currentUser.nip.trim().toLowerCase()
+                : false
+          ),
+    [isStaff, students, classFilter, searchQuery, linkedStudentId, isSiswa, currentUser]
+  );
 
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('grid');
+  const pageSize = viewMode === 'grid' ? 24 : 40;
+  const totalPages = Math.max(1, Math.ceil(visibleStudents.length / pageSize));
+  const safePage = Math.min(page, totalPages);
+  const paginatedStudents = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return visibleStudents.slice(start, start + pageSize);
+  }, [visibleStudents, safePage, pageSize]);
+
+  useEffect(() => {
+    setPage(1);
+  }, [searchQuery, classFilter, viewMode]);
+
   const [selectedId, setSelectedId] = useState<string>(
     initialSelectedId || visibleStudents[0]?.id || ''
   );
@@ -409,20 +446,31 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setTransferNotice('');
     try {
       const targetIdSet = new Set(targets.map((s) => s.id));
-      const batch = writeBatch(db);
-      targets.forEach((s) => batch.delete(doc(db, COLLECTIONS.students, s.id)));
-      users
-        .filter((u) => Boolean(u.linked_student_id) && targetIdSet.has(u.linked_student_id!))
-        .forEach((u) => {
-          batch.set(
-            doc(db, COLLECTIONS.users, u.id),
-            sanitizeUserForFirestore({
-              ...u,
-              linked_student_id: '',
-            })
-          );
+      const linkedUsers = users.filter(
+        (u) => Boolean(u.linked_student_id) && targetIdSet.has(u.linked_student_id!)
+      );
+      const ops: Array<{ type: 'delStudent' | 'unlinkUser'; student?: WcStudent; user?: WcUser }> = [
+        ...targets.map((student) => ({ type: 'delStudent' as const, student })),
+        ...linkedUsers.map((user) => ({ type: 'unlinkUser' as const, user })),
+      ];
+      for (let i = 0; i < ops.length; i += 350) {
+        const chunk = ops.slice(i, i + 350);
+        const batch = writeBatch(db);
+        chunk.forEach((op) => {
+          if (op.type === 'delStudent' && op.student) {
+            batch.delete(doc(db, COLLECTIONS.students, op.student.id));
+          } else if (op.type === 'unlinkUser' && op.user) {
+            batch.set(
+              doc(db, COLLECTIONS.users, op.user.id),
+              sanitizeUserForFirestore({
+                ...op.user,
+                linked_student_id: '',
+              })
+            );
+          }
         });
-      await batch.commit();
+        await batch.commit();
+      }
       setCheckedIds([]);
       setTransferNotice(`${targets.length} data murid terpilih berhasil dihapus.`);
     } catch (err) {
@@ -465,9 +513,11 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setTransferNotice('');
     const now = new Date().toISOString();
     try {
-      await Promise.all(
-        targets.map((s) =>
-          setDoc(
+      for (let i = 0; i < targets.length; i += 350) {
+        const chunk = targets.slice(i, i + 350);
+        const batch = writeBatch(db);
+        chunk.forEach((s) => {
+          batch.set(
             doc(db, COLLECTIONS.students, s.id),
             sanitizeStudentForFirestore({
               ...s,
@@ -476,9 +526,10 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
               data_locked_by: locked ? actorLabel : '',
               updated_at: now,
             })
-          )
-        )
-      );
+          );
+        });
+        await batch.commit();
+      }
       setTransferNotice(
         locked
           ? `${targets.length} data murid terpilih berhasil dikunci.`
@@ -493,7 +544,39 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
     setTransferError('');
     setTransferNotice('');
     try {
-      const parsed = await importStudentsFromFile(file);
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.csv') || lower.endsWith('.xlsx') || lower.endsWith('.xls')) {
+        const wb = lower.endsWith('.csv')
+          ? XLSX.read(await file.text(), { type: 'string' })
+          : XLSX.read(await file.arrayBuffer(), { type: 'array' });
+        const sheetName =
+          wb.SheetNames.find((n) => /murid|data|peserta/i.test(n)) || wb.SheetNames[0];
+        const ws = wb.Sheets[sheetName];
+        const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, raw: false });
+        if (isDapodikAoa(aoa)) {
+          const dapodikRows = parseDapodikAoa(aoa);
+          if (dapodikRows.length === 0) {
+            throw new Error('Tidak ada baris peserta didik valid pada file Dapodik.');
+          }
+          const plan = buildDapodikSyncPlan(dapodikRows, students, users);
+          if (plan.totalWrites === 0) {
+            setTransferNotice(
+              `Semua ${plan.parsedCount} data murid dari "${file.name}" beserta akun Siswa & Orang Tua sudah lengkap dan sinkron.`
+            );
+            return;
+          }
+          await executeDapodikSyncToFirestore(plan);
+          if (plan.studentsToWrite[0]) {
+            setSelectedId(plan.studentsToWrite[0].id);
+          }
+          setTransferNotice(
+            `Berhasil sinkron ${plan.parsedCount} data Dapodik dari "${file.name}": ${plan.studentCreatedCount} murid baru, ${plan.studentUpdatedCount} murid diperbarui, ${plan.siswaCreatedCount + plan.siswaUpdatedCount} akun Siswa & ${plan.ortuCreatedCount + plan.ortuUpdatedCount} akun Orang Tua disesuaikan.`
+          );
+          return;
+        }
+      }
+
+      const parsed = await importStudentsFromFile(file, students);
       const prepared = parsed.map((st) => {
         const matchedByName = st.guru_wali_nama?.trim()
           ? guruWaliUsers.find(
@@ -515,15 +598,15 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
         });
       });
 
-      for (let i = 0; i < prepared.length; i += 400) {
-        const chunk = prepared.slice(i, i + 400);
+      for (let i = 0; i < prepared.length; i += 350) {
+        const chunk = prepared.slice(i, i + 350);
         const batch = writeBatch(db);
         chunk.forEach((st) => {
           batch.set(doc(db, COLLECTIONS.students, st.id), st);
         });
         await batch.commit();
       }
-      setSelectedId(prepared[0].id);
+      if (prepared[0]) setSelectedId(prepared[0].id);
       setTransferNotice(
         `Berhasil mengimpor ${prepared.length} data murid dari "${file.name}" ke database.`
       );
@@ -848,6 +931,20 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             {isStaff && (
               <>
+                {classOptions.length > 2 && (
+                  <select
+                    value={classFilter}
+                    onChange={(e) => setClassFilter(e.target.value)}
+                    className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  >
+                    {classOptions.map((c) => (
+                      <option key={c} value={c}>
+                        {c === 'Semua' ? 'Semua Kelas' : `Kelas ${c}`}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
                   <button
                     type="button"
@@ -984,8 +1081,9 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
           </p>
         </div>
       ) : !isStaff ? null : viewMode === 'grid' ? (
+        <div className="space-y-4">
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-          {visibleStudents.map((st) => {
+          {paginatedStudents.map((st) => {
             const active = selectedStudent?.id === st.id;
             const isChecked = checkedIds.includes(st.id);
             const pct = calcAttendancePct(st.kehadiran);
@@ -1133,6 +1231,39 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
             );
           })}
         </div>
+        {totalPages > 1 && (
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+            <span>
+              Menampilkan {(safePage - 1) * pageSize + 1}–
+              {Math.min(safePage * pageSize, visibleStudents.length)} dari{' '}
+              <strong>{visibleStudents.length}</strong> murid
+            </span>
+            <div className="inline-flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Sebelumnya</span>
+              </button>
+              <span className="px-2 font-mono-tabular font-semibold">
+                Hal {safePage} / {totalPages}
+              </span>
+              <button
+                type="button"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+              >
+                <span>Berikutnya</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+        </div>
       ) : (
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl overflow-hidden">
           <div className="overflow-x-auto">
@@ -1169,7 +1300,7 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                {visibleStudents.map((st, idx) => {
+                {paginatedStudents.map((st, idx) => {
                   const isChecked = checkedIds.includes(st.id);
                   const ttlDisplay =
                     [st.tempat_lahir, st.tanggal_lahir].filter(Boolean).join(', ') || st.ttl || '-';
@@ -1318,6 +1449,38 @@ export const StudentsView: React.FC<StudentsViewProps> = ({
               </tbody>
             </table>
           </div>
+          {totalPages > 1 && (
+            <div className="px-4 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+              <span>
+                Menampilkan {(safePage - 1) * pageSize + 1}–
+                {Math.min(safePage * pageSize, visibleStudents.length)} dari{' '}
+                <strong>{visibleStudents.length}</strong> murid
+              </span>
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  <span>Sebelumnya</span>
+                </button>
+                <span className="px-2 font-mono-tabular font-semibold">
+                  Hal {safePage} / {totalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={safePage >= totalPages}
+                  onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-40 cursor-pointer"
+                >
+                  <span>Berikutnya</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
 

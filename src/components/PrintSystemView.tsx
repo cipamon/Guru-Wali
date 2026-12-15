@@ -4662,7 +4662,7 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                   </label>
 
                   <div className="max-h-60 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-xl">
-                    {filteredPickerStudents.map((st) => {
+                    {filteredPickerStudents.slice(0, 80).map((st) => {
                       const isChecked = selectedStudentIds.includes(st.id);
                       const isOnlySelected = isChecked && selectedStudentIds.length === 1;
                       return (
@@ -4703,6 +4703,11 @@ export const PrintSystemView: React.FC<PrintSystemViewProps> = ({
                         </button>
                       );
                     })}
+                    {filteredPickerStudents.length > 80 && (
+                      <p className="px-3 py-2 text-center text-[10px] text-slate-500 bg-slate-50 dark:bg-slate-800/40">
+                        Menampilkan 80 dari {filteredPickerStudents.length} murid. Ketik di pencarian untuk menyaring lebih spesifik.
+                      </p>
+                    )}
                     {filteredPickerStudents.length === 0 && (
                       <p className="px-3 py-4 text-center text-xs text-slate-500">
                         Tidak ada murid yang cocok dengan pencarian.

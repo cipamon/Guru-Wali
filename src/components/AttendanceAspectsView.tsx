@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Sparkles,
   Save,
@@ -8,6 +8,9 @@ import {
   CheckSquare,
   Square,
   Wand2,
+  Search,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { doc, setDoc, writeBatch } from 'firebase/firestore';
 import {
@@ -142,15 +145,80 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [matrixNotice, setMatrixNotice] = useState('');
   const [matrixError, setMatrixError] = useState('');
+  const [matrixSearch, setMatrixSearch] = useState('');
+  const [matrixClassFilter, setMatrixClassFilter] = useState('Semua');
+  const [matrixPage, setMatrixPage] = useState(1);
+  const [studentSelectFilter, setStudentSelectFilter] = useState('');
   const editorRef = useRef<HTMLDivElement | null>(null);
 
-  const visibleIds = visibleStudents.map((s) => s.id);
-  const activeChecked = checkedIds.filter((id) => visibleIds.includes(id));
-  const allSelected = visibleIds.length > 0 && activeChecked.length === visibleIds.length;
+  const MATRIX_PAGE_SIZE = 25;
+
+  const uniqueMatrixClasses = useMemo(
+    () =>
+      Array.from(new Set(visibleStudents.map((s) => s.kelas).filter(Boolean))).sort((a, b) =>
+        a.localeCompare(b, 'id')
+      ),
+    [visibleStudents]
+  );
+
+  const filteredMatrixStudents = useMemo(() => {
+    const q = matrixSearch.trim().toLowerCase();
+    return visibleStudents.filter((s) => {
+      if (matrixClassFilter !== 'Semua' && s.kelas !== matrixClassFilter) return false;
+      if (!q) return true;
+      return (
+        s.nama_lengkap.toLowerCase().includes(q) ||
+        s.nis.toLowerCase().includes(q) ||
+        s.nisn.toLowerCase().includes(q) ||
+        s.kelas.toLowerCase().includes(q)
+      );
+    });
+  }, [visibleStudents, matrixSearch, matrixClassFilter]);
+
+  const totalMatrixPages = Math.max(1, Math.ceil(filteredMatrixStudents.length / MATRIX_PAGE_SIZE));
+  const safeMatrixPage = Math.min(matrixPage, totalMatrixPages);
+  const pagedMatrixStudents = useMemo(
+    () =>
+      filteredMatrixStudents.slice(
+        (safeMatrixPage - 1) * MATRIX_PAGE_SIZE,
+        safeMatrixPage * MATRIX_PAGE_SIZE
+      ),
+    [filteredMatrixStudents, safeMatrixPage]
+  );
+
+  useEffect(() => {
+    setMatrixPage(1);
+  }, [matrixSearch, matrixClassFilter]);
+
+  const filteredAspectSelectStudents = useMemo(() => {
+    const q = studentSelectFilter.trim().toLowerCase();
+    const matched = q
+      ? visibleStudents.filter(
+          (s) =>
+            s.nama_lengkap.toLowerCase().includes(q) ||
+            s.kelas.toLowerCase().includes(q) ||
+            s.nis.toLowerCase().includes(q)
+        )
+      : visibleStudents;
+    const sliced = matched.slice(0, 60);
+    if (selectedStudent && !sliced.some((s) => s.id === selectedStudent.id)) {
+      return [selectedStudent, ...sliced];
+    }
+    return sliced;
+  }, [visibleStudents, studentSelectFilter, selectedStudent]);
+
+  const visibleIdSet = useMemo(() => new Set(visibleStudents.map((s) => s.id)), [visibleStudents]);
+  const activeChecked = useMemo(
+    () => checkedIds.filter((id) => visibleIdSet.has(id)),
+    [checkedIds, visibleIdSet]
+  );
+  const allSelected =
+    filteredMatrixStudents.length > 0 &&
+    filteredMatrixStudents.every((s) => activeChecked.includes(s.id));
   const targetStudents =
     activeChecked.length > 0
       ? visibleStudents.filter((s) => activeChecked.includes(s.id))
-      : visibleStudents;
+      : filteredMatrixStudents;
 
   const toggleSelect = (id: string) => {
     setCheckedIds((prev) =>
@@ -159,10 +227,12 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
   };
 
   const toggleSelectAll = () => {
+    const scopeIds = filteredMatrixStudents.map((s) => s.id);
     if (allSelected) {
-      setCheckedIds((prev) => prev.filter((id) => !visibleIds.includes(id)));
+      const scopeSet = new Set(scopeIds);
+      setCheckedIds((prev) => prev.filter((id) => !scopeSet.has(id)));
     } else {
-      setCheckedIds((prev) => Array.from(new Set([...prev, ...visibleIds])));
+      setCheckedIds((prev) => Array.from(new Set([...prev, ...scopeIds])));
     }
   };
 
@@ -290,10 +360,10 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
     setMatrixNotice('');
     try {
       const now = new Date().toISOString();
-      const batch = writeBatch(db);
-      visibleStudents
-        .filter((s) => activeChecked.includes(s.id))
-        .forEach((st) => {
+      const targets = visibleStudents.filter((s) => activeChecked.includes(s.id));
+      for (let i = 0; i < targets.length; i += 350) {
+        const batch = writeBatch(db);
+        targets.slice(i, i + 350).forEach((st) => {
           batch.set(
             doc(db, COLLECTIONS.students, st.id),
             sanitizeStudentForFirestore({
@@ -303,7 +373,8 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
             })
           );
         });
-      await batch.commit();
+        await batch.commit();
+      }
       setMatrixNotice(`Presensi P1–P9 untuk ${activeChecked.length} murid berhasil direset.`);
       setCheckedIds((prev) => prev.filter((id) => !activeChecked.includes(id)));
     } catch (err) {
@@ -385,16 +456,22 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
     setMatrixNotice('');
     try {
       const rows = await importRecordsFromFile(file);
-      let updatedCount = 0;
+      const byNis = new Map<string, WcStudent>();
+      const byNama = new Map<string, WcStudent>();
+      visibleStudents.forEach((s) => {
+        if (s.nis.trim()) byNis.set(s.nis.trim().toLowerCase(), s);
+        if (s.nama_lengkap.trim()) byNama.set(s.nama_lengkap.trim().toLowerCase(), s);
+      });
+
+      const updates: WcStudent[] = [];
+      const now = new Date().toISOString();
 
       for (const row of rows) {
         const nis = pickCell(row, 'NIS');
         const nama = pickCell(row, 'Nama Murid', 'Nama');
-        const matched = visibleStudents.find(
-          (s) =>
-            (nis && s.nis.trim().toLowerCase() === nis.toLowerCase()) ||
-            (nama && s.nama_lengkap.trim().toLowerCase() === nama.toLowerCase())
-        );
+        const matched =
+          (nis ? byNis.get(nis.toLowerCase()) : undefined) ||
+          (nama ? byNama.get(nama.toLowerCase()) : undefined);
         if (!matched) continue;
 
         const nextKehadiran = Array.from({ length: 9 }, (_, i) => {
@@ -421,25 +498,32 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
           potensi_minat: potensi,
         });
 
-        await setDoc(
-          doc(db, COLLECTIONS.students, matched.id),
+        updates.push(
           sanitizeStudentForFirestore({
             ...matched,
             kehadiran: nextKehadiran,
             perkembangan: nextPerkembangan,
-            updated_at: new Date().toISOString(),
+            updated_at: now,
           })
         );
-        updatedCount += 1;
       }
 
-      if (updatedCount === 0) {
+      if (updates.length === 0) {
         throw new Error(
           'Tidak ada murid yang cocok berdasarkan NIS atau Nama Murid pada file yang diunggah.'
         );
       }
+
+      for (let i = 0; i < updates.length; i += 350) {
+        const batch = writeBatch(db);
+        updates.slice(i, i + 350).forEach((item) => {
+          batch.set(doc(db, COLLECTIONS.students, item.id), item);
+        });
+        await batch.commit();
+      }
+
       setMatrixNotice(
-        `Berhasil memperbarui presensi & evaluasi 5 aspek untuk ${updatedCount} murid.`
+        `Berhasil memperbarui presensi & evaluasi 5 aspek untuk ${updates.length} murid.`
       );
     } catch (err) {
       setMatrixError(err instanceof Error ? err.message : 'Gagal mengimpor file presensi.');
@@ -565,7 +649,7 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
         </div>
 
         <DataActionsBar
-          totalCount={visibleStudents.length}
+          totalCount={filteredMatrixStudents.length}
           selectedCount={activeChecked.length}
           allSelected={allSelected}
           onToggleSelectAll={toggleSelectAll}
@@ -644,6 +728,41 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
           error={matrixError}
         />
 
+        {visibleStudents.length > 10 && (
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="text"
+                value={matrixSearch}
+                onChange={(e) => setMatrixSearch(e.target.value)}
+                placeholder="Cari nama, NIS, NISN, atau kelas murid..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+              />
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {uniqueMatrixClasses.length > 1 && (
+                <select
+                  value={matrixClassFilter}
+                  onChange={(e) => setMatrixClassFilter(e.target.value)}
+                  className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200"
+                >
+                  <option value="Semua">Semua Kelas ({visibleStudents.length})</option>
+                  {uniqueMatrixClasses.map((cls) => (
+                    <option key={cls} value={cls}>
+                      {cls}
+                    </option>
+                  ))}
+                </select>
+              )}
+              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                Menampilkan {pagedMatrixStudents.length} dari {filteredMatrixStudents.length} murid
+              </span>
+            </div>
+          </div>
+        )}
+
         <div className="overflow-x-auto">
           <table className="w-full text-left text-xs">
             <thead className="bg-slate-50 dark:bg-slate-800/70 border-b border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300">
@@ -673,7 +792,7 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-              {visibleStudents.map((st) => {
+              {pagedMatrixStudents.map((st) => {
                 const pct = calcAttendancePct(st.kehadiran);
                 const isChecked = activeChecked.includes(st.id);
                 return (
@@ -740,16 +859,46 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
                   </tr>
                 );
               })}
-              {visibleStudents.length === 0 && (
+              {pagedMatrixStudents.length === 0 && (
                 <tr>
                   <td colSpan={13} className="py-8 text-center text-slate-500">
-                    Belum ada data murid.
+                    {visibleStudents.length === 0
+                      ? 'Belum ada data murid.'
+                      : 'Tidak ada murid yang cocok dengan filter.'}
                   </td>
                 </tr>
               )}
             </tbody>
           </table>
         </div>
+
+        {totalMatrixPages > 1 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+            <span className="text-slate-500 dark:text-slate-400">
+              Halaman <strong>{safeMatrixPage}</strong> dari <strong>{totalMatrixPages}</strong>
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={safeMatrixPage <= 1}
+                onClick={() => setMatrixPage((p) => Math.max(1, p - 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Sebelumnya</span>
+              </button>
+              <button
+                type="button"
+                disabled={safeMatrixPage >= totalMatrixPages}
+                onClick={() => setMatrixPage((p) => Math.min(totalMatrixPages, p + 1))}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 disabled:opacity-40 cursor-pointer"
+              >
+                <span>Berikutnya</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Visual Growth Tracking Chart (Recharts) */}
@@ -799,17 +948,28 @@ export const AttendanceAspectsView: React.FC<AttendanceAspectsViewProps> = ({
 
             <div className="flex flex-wrap items-center gap-2.5">
               {visibleStudents.length > 1 && (
-                <select
-                  value={selectedStudent.id}
-                  onChange={(e) => setSelectedId(e.target.value)}
-                  className="px-3 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
-                >
-                  {visibleStudents.map((s) => (
-                    <option key={s.id} value={s.id}>
-                      {s.nama_lengkap} ({s.kelas})
-                    </option>
-                  ))}
-                </select>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {visibleStudents.length > 60 && (
+                    <input
+                      type="text"
+                      value={studentSelectFilter}
+                      onChange={(e) => setStudentSelectFilter(e.target.value)}
+                      placeholder="Filter murid..."
+                      className="w-36 px-2.5 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white"
+                    />
+                  )}
+                  <select
+                    value={selectedStudent.id}
+                    onChange={(e) => setSelectedId(e.target.value)}
+                    className="max-w-[230px] px-3 py-2 rounded-xl text-xs font-semibold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                  >
+                    {filteredAspectSelectStudents.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.nama_lengkap} ({s.kelas})
+                      </option>
+                    ))}
+                  </select>
+                </div>
               )}
 
               {canEdit && (

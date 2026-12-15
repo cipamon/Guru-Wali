@@ -92,12 +92,20 @@ export interface BkDetail {
 }
 
 export interface PerwalianIndukData {
-  // A. Data Identitas & Kontak Siswa
+  // A. Data Identitas, Dokumen & Kontak Siswa
   nik: string;
+  no_kk: string;
+  no_reg_akta: string;
+  skhun: string;
+  no_peserta_un: string;
+  no_seri_ijazah: string;
+  email_pribadi: string;
+  telepon_rumah: string;
   media_sosial: string;
   // B. Data Alamat, Domisili & Geografis
   alamat_kk: string;
   rt_rw: string;
+  dusun: string;
   kelurahan: string;
   kecamatan: string;
   kabupaten_kota: string;
@@ -111,31 +119,49 @@ export interface PerwalianIndukData {
   moda_transportasi: string;
   // C. Data Orang Tua / Wali & Kontak Darurat
   status_ayah: string;
+  tahun_lahir_ayah: string;
+  nik_ayah: string;
   hp_ayah: string;
   pendidikan_ayah: string;
   penghasilan_ayah: string;
   status_ibu: string;
+  tahun_lahir_ibu: string;
+  nik_ibu: string;
   hp_ibu: string;
   pendidikan_ibu: string;
   penghasilan_ibu: string;
   nama_wali: string;
+  tahun_lahir_wali: string;
+  nik_wali: string;
+  pendidikan_wali: string;
+  pekerjaan_wali: string;
+  penghasilan_wali: string;
   hubungan_wali: string;
   hp_wali: string;
   alamat_wali: string;
   kontak_darurat_nama: string;
   kontak_darurat_hp: string;
-  // D. Data Sosial-Ekonomi & Bantuan Pendidikan
+  // D. Data Sosial-Ekonomi, Bantuan & Rekening Bank
   anak_ke: string;
   jumlah_saudara: string;
   status_kepemilikan_rumah: string;
   penerima_bantuan: string;
   jenis_bantuan: string;
   no_kartu_bantuan: string;
+  no_kps: string;
+  no_kip: string;
+  nama_di_kip: string;
+  no_kks: string;
+  layak_pip: string;
+  bank: string;
+  no_rekening: string;
+  rekening_atas_nama: string;
   kendala_ekonomi: string;
   // E. Data Kesehatan Fisik & Psikologis
   golongan_darah: string;
   tinggi_badan_cm: string;
   berat_badan_kg: string;
+  lingkar_kepala_cm: string;
   riwayat_penyakit: string;
   riwayat_alergi: string;
   kebutuhan_alat_bantu: string;

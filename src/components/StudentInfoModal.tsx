@@ -412,20 +412,27 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
             <div className="space-y-5">
               <div>
                 <h4 className="font-bold text-slate-900 dark:text-white mb-2.5">
-                  A. Data Identitas &amp; Kontak Siswa (12 Butir)
+                  A. Data Identitas, Dokumen &amp; Kontak Siswa
                 </h4>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {renderField('1. Nama Lengkap', student.nama_lengkap)}
                   {renderField('2. Nama Panggilan', student.nama_panggilan)}
-                  {renderField('3. NIS', student.nis)}
+                  {renderField('3. NIS / NIPD', student.nis)}
                   {renderField('4. NISN', student.nisn)}
                   {renderField('5. NIK', ind.nik)}
+                  {renderField('Nomor KK', ind.no_kk)}
+                  {renderField('No. Reg. Akta Lahir', ind.no_reg_akta)}
                   {renderField('6–7. Tempat, Tanggal Lahir', ttlDisplay)}
                   {renderField('8. Jenis Kelamin', student.jenis_kelamin === 'P' ? 'Perempuan' : 'Laki-laki')}
                   {renderField('9. Agama', student.agama)}
                   {renderField('10. HP / WhatsApp Siswa', student.whatsapp)}
-                  {renderField('11. Email Aktif', student.email)}
+                  {renderField('Telepon Rumah / Ortu', ind.telepon_rumah)}
+                  {renderField('11. Email Akun', student.email)}
+                  {renderField('Email Pribadi (Dapodik)', ind.email_pribadi)}
                   {renderField('12. Akun Media Sosial', ind.media_sosial)}
+                  {renderField('SKHUN', ind.skhun)}
+                  {renderField('No. Peserta UN', ind.no_peserta_un)}
+                  {renderField('No. Seri Ijazah', ind.no_seri_ijazah)}
                   {renderField('Kelas / Absen', `${student.kelas} / Absen ${student.no_absen || '-'}`)}
                 </div>
               </div>
@@ -433,7 +440,7 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
               <div>
                 <div className="flex items-center justify-between gap-2 mb-2.5">
                   <h4 className="font-bold text-slate-900 dark:text-white">
-                    B. Data Alamat, Domisili &amp; Geografis (13 Butir)
+                    B. Data Alamat, Domisili &amp; Geografis
                   </h4>
                   {mapsHref && (
                     <a
@@ -450,6 +457,7 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <div className="sm:col-span-2">{renderField('1. Alamat Sesuai KK', ind.alamat_kk)}</div>
                   {renderField('2. RT / RW', ind.rt_rw)}
+                  {renderField('Dusun / Dukuh', ind.dusun)}
                   {renderField('3. Desa / Kelurahan', ind.kelurahan)}
                   {renderField('4. Kecamatan', ind.kecamatan)}
                   {renderField('5. Kabupaten / Kota', ind.kabupaten_kota)}
@@ -470,23 +478,28 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
             <div className="space-y-5">
               <div>
                 <h4 className="font-bold text-slate-900 dark:text-white mb-2.5">
-                  C. Data Orang Tua / Wali &amp; Kontak Darurat (18 Butir)
+                  C. Data Orang Tua / Wali &amp; Kontak Darurat
                 </h4>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {renderField('1. Nama Lengkap Ayah', student.nama_ayah)}
-                  {renderField('2. Status Ayah', ind.status_ayah)}
+                  {renderField('Status & Tahun Lahir Ayah', `${ind.status_ayah || '-'}${ind.tahun_lahir_ayah ? ` · Lahir ${ind.tahun_lahir_ayah}` : ''}`)}
+                  {renderField('NIK Ayah', ind.nik_ayah)}
                   {renderField('3. HP / WhatsApp Ayah', ind.hp_ayah)}
                   {renderField('4. Pendidikan Ayah', ind.pendidikan_ayah)}
                   {renderField('5. Pekerjaan Ayah', student.pekerjaan_ayah)}
                   {renderField('6. Penghasilan Ayah/Bulan', ind.penghasilan_ayah)}
                   {renderField('7. Nama Lengkap Ibu', student.nama_ibu)}
-                  {renderField('8. Status Ibu', ind.status_ibu)}
+                  {renderField('Status & Tahun Lahir Ibu', `${ind.status_ibu || '-'}${ind.tahun_lahir_ibu ? ` · Lahir ${ind.tahun_lahir_ibu}` : ''}`)}
+                  {renderField('NIK Ibu', ind.nik_ibu)}
                   {renderField('9. HP / WhatsApp Ibu', ind.hp_ibu)}
                   {renderField('10. Pendidikan Ibu', ind.pendidikan_ibu)}
                   {renderField('11. Pekerjaan Ibu', student.pekerjaan_ibu)}
                   {renderField('12. Penghasilan Ibu/Bulan', ind.penghasilan_ibu)}
                   {renderField('13. Nama Wali', ind.nama_wali)}
+                  {renderField('Tahun Lahir & NIK Wali', [ind.tahun_lahir_wali, ind.nik_wali].filter(Boolean).join(' · ') || '-')}
                   {renderField('14. Hubungan Wali', ind.hubungan_wali)}
+                  {renderField('Pendidikan & Pekerjaan Wali', [ind.pendidikan_wali, ind.pekerjaan_wali].filter(Boolean).join(' / ') || '-')}
+                  {renderField('Penghasilan Wali', ind.penghasilan_wali)}
                   {renderField('15. HP / WhatsApp Wali', ind.hp_wali)}
                   <div className="sm:col-span-3">{renderField('16. Alamat Lengkap Wali', ind.alamat_wali)}</div>
                   {renderField('17. Nama Kontak Darurat Lainnya', ind.kontak_darurat_nama)}
@@ -497,15 +510,22 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
 
               <div>
                 <h4 className="font-bold text-slate-900 dark:text-white mb-2.5">
-                  D. Data Sosial-Ekonomi &amp; Bantuan Pendidikan (6 Butir)
+                  D. Data Sosial-Ekonomi, Bantuan &amp; Rekening Bank
                 </h4>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {renderField('1. Anak Ke / Jumlah Saudara', `Anak ke-${ind.anak_ke || '-'} dari ${ind.jumlah_saudara || '-'} bersaudara`)}
                   {renderField('2. Kepemilikan Rumah Keluarga', ind.status_kepemilikan_rumah)}
                   {renderField('3. Penerima Bantuan Sosial/Pendidikan', ind.penerima_bantuan)}
                   {renderField('4. Jenis Bantuan', ind.jenis_bantuan)}
-                  {renderField('5. Nomor Kartu Bantuan (KIP/KKS)', ind.no_kartu_bantuan)}
-                  {renderField('6. Kendala Ekonomi Keluarga', ind.kendala_ekonomi)}
+                  {renderField('5. Ringkasan Nomor Kartu Bantuan', ind.no_kartu_bantuan)}
+                  {renderField('No. KPS', ind.no_kps)}
+                  {renderField('No. KIP', ind.no_kip)}
+                  {renderField('Nama di KIP', ind.nama_di_kip)}
+                  {renderField('No. KKS', ind.no_kks)}
+                  {renderField('Layak PIP (Usulan Sekolah)', ind.layak_pip)}
+                  {renderField('Bank', ind.bank)}
+                  {renderField('No. Rekening & Atas Nama', [ind.no_rekening, ind.rekening_atas_nama].filter(Boolean).join(' · ') || '-')}
+                  <div className="sm:col-span-3">{renderField('6. Kendala Ekonomi / Alasan Layak PIP', ind.kendala_ekonomi)}</div>
                 </div>
               </div>
             </div>
@@ -515,11 +535,11 @@ export const StudentInfoModal: React.FC<StudentInfoModalProps> = ({
             <div className="space-y-5">
               <div>
                 <h4 className="font-bold text-slate-900 dark:text-white mb-2.5">
-                  E. Data Kesehatan Fisik &amp; Psikologis (7 Butir)
+                  E. Data Kesehatan Fisik &amp; Psikologis
                 </h4>
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   {renderField('1. Golongan Darah', ind.golongan_darah)}
-                  {renderField('2. Tinggi / Berat Badan', `${ind.tinggi_badan_cm || '-'} cm / ${ind.berat_badan_kg || '-'} kg`)}
+                  {renderField('2. Tinggi / Berat / Lingkar Kepala', `${ind.tinggi_badan_cm || '-'} cm / ${ind.berat_badan_kg || '-'} kg / LK ${ind.lingkar_kepala_cm || '-'} cm`)}
                   {renderField('5. Kebutuhan Alat Bantu Khusus', ind.kebutuhan_alat_bantu)}
                   <div className="sm:col-span-3">{renderField('3. Riwayat Penyakit Kronis / Bawaan', ind.riwayat_penyakit)}</div>
                   <div className="sm:col-span-3">{renderField('4. Riwayat Alergi (Obat / Makanan)', ind.riwayat_alergi)}</div>

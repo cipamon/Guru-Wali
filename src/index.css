@@ -204,6 +204,17 @@
     background: #ffffff !important;
     color: #0f172a !important;
   }
+
+  .resizable-report-table table thead,
+  .print-table-portal table thead {
+    display: table-header-group !important;
+  }
+
+  .resizable-report-table table tbody tr,
+  .print-table-portal table tbody tr {
+    break-inside: avoid !important;
+    page-break-inside: avoid !important;
+  }
 }
 
 .resizable-report-table table {

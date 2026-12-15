@@ -34,6 +34,12 @@ import {
   resolveCoverDetails,
   resolveStudentInduk,
 } from './firebase';
+import {
+  buildDapodikSyncPlan,
+  formatTempatLahirTitleCase,
+  isDapodikAoa,
+  parseDapodikAoa,
+} from './dapodikImport';
 import { resolveTableStyle } from './tableStyles';
 import type {
   CoverElementKey,
@@ -677,11 +683,19 @@ function getStudentExportColumns(st: WcStudent): Record<string, string | number>
     // A. Identitas & Kontak
     'Nama Panggilan': st.nama_panggilan,
     NIK: ind.nik,
+    'No KK': ind.no_kk,
+    'No Reg Akta Lahir': ind.no_reg_akta,
+    SKHUN: ind.skhun,
+    'No Peserta UN': ind.no_peserta_un,
+    'No Seri Ijazah': ind.no_seri_ijazah,
+    'Email Pribadi': ind.email_pribadi,
+    'Telepon Rumah': ind.telepon_rumah,
     Agama: st.agama,
     'Media Sosial': ind.media_sosial,
     // B. Alamat, Domisili & Koordinat
     'Alamat KK': ind.alamat_kk,
     'RT / RW': ind.rt_rw,
+    Dusun: ind.dusun,
     'Desa / Kelurahan': ind.kelurahan,
     Kecamatan: ind.kecamatan,
     'Kabupaten / Kota': ind.kabupaten_kota,
@@ -696,17 +710,26 @@ function getStudentExportColumns(st: WcStudent): Record<string, string | number>
     // C. Orang Tua / Wali & Kontak Darurat
     'Nama Ayah': st.nama_ayah,
     'Status Ayah': ind.status_ayah,
+    'Tahun Lahir Ayah': ind.tahun_lahir_ayah,
+    'NIK Ayah': ind.nik_ayah,
     'HP Ayah': ind.hp_ayah,
     'Pendidikan Ayah': ind.pendidikan_ayah,
     'Pekerjaan Ayah': st.pekerjaan_ayah,
     'Penghasilan Ayah': ind.penghasilan_ayah,
     'Nama Ibu': st.nama_ibu,
     'Status Ibu': ind.status_ibu,
+    'Tahun Lahir Ibu': ind.tahun_lahir_ibu,
+    'NIK Ibu': ind.nik_ibu,
     'HP Ibu': ind.hp_ibu,
     'Pendidikan Ibu': ind.pendidikan_ibu,
     'Pekerjaan Ibu': st.pekerjaan_ibu,
     'Penghasilan Ibu': ind.penghasilan_ibu,
     'Nama Wali': ind.nama_wali,
+    'Tahun Lahir Wali': ind.tahun_lahir_wali,
+    'NIK Wali': ind.nik_wali,
+    'Pendidikan Wali': ind.pendidikan_wali,
+    'Pekerjaan Wali': ind.pekerjaan_wali,
+    'Penghasilan Wali': ind.penghasilan_wali,
     'Hubungan Wali': ind.hubungan_wali,
     'HP Wali': ind.hp_wali,
     'Alamat Wali': ind.alamat_wali,
@@ -721,11 +744,20 @@ function getStudentExportColumns(st: WcStudent): Record<string, string | number>
     'Penerima Bantuan': ind.penerima_bantuan,
     'Jenis Bantuan': ind.jenis_bantuan,
     'No Kartu Bantuan': ind.no_kartu_bantuan,
+    'No KPS': ind.no_kps,
+    'No KIP': ind.no_kip,
+    'Nama di KIP': ind.nama_di_kip,
+    'No KKS': ind.no_kks,
+    'Layak PIP': ind.layak_pip,
+    Bank: ind.bank,
+    'No Rekening': ind.no_rekening,
+    'Rekening Atas Nama': ind.rekening_atas_nama,
     'Kendala Ekonomi': ind.kendala_ekonomi,
     // E. Kesehatan Fisik & Psikologis
     'Golongan Darah': ind.golongan_darah,
     'Tinggi Badan (cm)': ind.tinggi_badan_cm,
     'Berat Badan (kg)': ind.berat_badan_kg,
+    'Lingkar Kepala (cm)': ind.lingkar_kepala_cm,
     'Riwayat Penyakit': ind.riwayat_penyakit,
     'Riwayat Alergi': ind.riwayat_alergi,
     'Alat Bantu Khusus': ind.kebutuhan_alat_bantu,
@@ -874,9 +906,17 @@ function mapRowToStudent(raw: Record<string, unknown>, idx: number): WcStudent |
   const perwalian_induk = {
     ...emptyInduk,
     nik: pick('nik'),
+    no_kk: pick('no kk', 'no. kk'),
+    no_reg_akta: pick('no reg akta lahir', 'no registrasi akta lahir'),
+    skhun: pick('skhun'),
+    no_peserta_un: pick('no peserta un', 'no peserta ujian nasional'),
+    no_seri_ijazah: pick('no seri ijazah'),
+    email_pribadi: pick('email pribadi'),
+    telepon_rumah: pick('telepon rumah', 'telepon'),
     media_sosial: pick('media sosial', 'akun media sosial'),
     alamat_kk: pick('alamat kk') || alamat,
     rt_rw: pick('rt / rw', 'rt/rw'),
+    dusun: pick('dusun'),
     kelurahan: pick('desa / kelurahan', 'kelurahan', 'desa'),
     kecamatan: pick('kecamatan'),
     kabupaten_kota: pick('kabupaten / kota', 'kabupaten', 'kota'),
@@ -889,14 +929,23 @@ function mapRowToStudent(raw: Record<string, unknown>, idx: number): WcStudent |
     waktu_tempuh_menit: pick('waktu tempuh (menit)', 'waktu tempuh'),
     moda_transportasi: pick('moda transportasi', 'transportasi'),
     status_ayah: pick('status ayah') || emptyInduk.status_ayah,
+    tahun_lahir_ayah: pick('tahun lahir ayah'),
+    nik_ayah: pick('nik ayah'),
     hp_ayah: pick('hp ayah', 'no hp ayah'),
     pendidikan_ayah: pick('pendidikan ayah'),
     penghasilan_ayah: pick('penghasilan ayah'),
     status_ibu: pick('status ibu') || emptyInduk.status_ibu,
+    tahun_lahir_ibu: pick('tahun lahir ibu'),
+    nik_ibu: pick('nik ibu'),
     hp_ibu: pick('hp ibu', 'no hp ibu'),
     pendidikan_ibu: pick('pendidikan ibu'),
     penghasilan_ibu: pick('penghasilan ibu'),
     nama_wali: pick('nama wali'),
+    tahun_lahir_wali: pick('tahun lahir wali'),
+    nik_wali: pick('nik wali'),
+    pendidikan_wali: pick('pendidikan wali'),
+    pekerjaan_wali: pick('pekerjaan wali'),
+    penghasilan_wali: pick('penghasilan wali'),
     hubungan_wali: pick('hubungan wali'),
     hp_wali: pick('hp wali'),
     alamat_wali: pick('alamat wali'),
@@ -908,10 +957,19 @@ function mapRowToStudent(raw: Record<string, unknown>, idx: number): WcStudent |
     penerima_bantuan: pick('penerima bantuan', 'status penerima bantuan') || emptyInduk.penerima_bantuan,
     jenis_bantuan: pick('jenis bantuan'),
     no_kartu_bantuan: pick('no kartu bantuan', 'nomor kartu bantuan'),
+    no_kps: pick('no kps', 'no. kps'),
+    no_kip: pick('no kip', 'nomor kip'),
+    nama_di_kip: pick('nama di kip'),
+    no_kks: pick('no kks', 'nomor kks'),
+    layak_pip: pick('layak pip'),
+    bank: pick('bank'),
+    no_rekening: pick('no rekening', 'nomor rekening bank'),
+    rekening_atas_nama: pick('rekening atas nama'),
     kendala_ekonomi: pick('kendala ekonomi'),
     golongan_darah: pick('golongan darah', 'gol darah'),
     tinggi_badan_cm: pick('tinggi badan (cm)', 'tinggi badan'),
     berat_badan_kg: pick('berat badan (kg)', 'berat badan'),
+    lingkar_kepala_cm: pick('lingkar kepala (cm)', 'lingkar kepala'),
     riwayat_penyakit: pick('riwayat penyakit') || emptyInduk.riwayat_penyakit,
     riwayat_alergi: pick('riwayat alergi') || emptyInduk.riwayat_alergi,
     kebutuhan_alat_bantu: pick('alat bantu khusus', 'kebutuhan alat bantu') || emptyInduk.kebutuhan_alat_bantu,
@@ -1048,6 +1106,7 @@ export function exportStudentsToPdf(students: WcStudent[], filename = 'Data_Muri
 
   autoTable(doc, {
     startY: 27,
+    rowPageBreak: 'avoid',
     head: [[
       'No Absen',
       'NIS / NISN',
@@ -1271,7 +1330,10 @@ async function readDocxTables(file: File): Promise<string[][][]> {
   });
 }
 
-export async function importStudentsFromFile(file: File): Promise<WcStudent[]> {
+export async function importStudentsFromFile(
+  file: File,
+  existingStudents: WcStudent[] = []
+): Promise<WcStudent[]> {
   const lower = file.name.toLowerCase();
   if (lower.endsWith('.docx')) {
     const tables = await readDocxTables(file);
@@ -1298,11 +1360,23 @@ export async function importStudentsFromFile(file: File): Promise<WcStudent[]> {
   }
 
   if (lower.endsWith('.xlsx') || lower.endsWith('.xls') || lower.endsWith('.csv')) {
-    const buf = await file.arrayBuffer();
-    const wb = XLSX.read(buf, { type: 'array' });
+    const isCsv = lower.endsWith('.csv');
+    const wb = isCsv
+      ? XLSX.read(await file.text(), { type: 'string', raw: true })
+      : XLSX.read(await file.arrayBuffer(), { type: 'array' });
     const sheetName =
-      wb.SheetNames.find((n) => /murid|data/i.test(n)) || wb.SheetNames[0];
+      wb.SheetNames.find((n) => /murid|data|peserta/i.test(n)) || wb.SheetNames[0];
     const ws = wb.Sheets[sheetName];
+    const aoa = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, raw: isCsv });
+    if (isDapodikAoa(aoa)) {
+      const dapodikRows = parseDapodikAoa(aoa);
+      if (dapodikRows.length === 0) {
+        throw new Error('Tidak ada baris peserta didik valid pada file Dapodik.');
+      }
+      const plan = buildDapodikSyncPlan(dapodikRows, existingStudents, []);
+      return plan.studentsToWrite;
+    }
+
     const json = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: '' });
     const out: WcStudent[] = [];
     json.forEach((row, idx) => {
@@ -2314,6 +2388,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
 
         autoTable(doc, {
           startY: tableStartY + tMeta.dy,
+          rowPageBreak: 'avoid',
           margin: {
             left: Math.max(12, pageW / 2 - 68 + tMeta.dx),
             right: Math.max(12, pageW / 2 - 68 - tMeta.dx),
@@ -2810,6 +2885,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       const mSopRuang = buildPdfTableMetrics(ctx.config, 'sop_ruang_lingkup', pageW - 35, 2);
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: {
           left: 20 + mSopRuang.sideExtraMargin,
           right: 15 + mSopRuang.sideExtraMargin,
@@ -2860,6 +2936,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       const mSopPros = buildPdfTableMetrics(ctx.config, 'sop_prosedur', pageW - 35, 4);
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: {
           left: 20 + mSopPros.sideExtraMargin,
           right: 15 + mSopPros.sideExtraMargin,
@@ -2932,6 +3009,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       const mLampAId = buildPdfTableMetrics(ctx.config, 'lampiran_a_identitas', pageW - 30, 4);
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: {
           left: 15 + mLampAId.sideExtraMargin,
           right: 15 + mLampAId.sideExtraMargin,
@@ -2999,6 +3077,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
 
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: { left: 15, right: 15 },
         theme: 'grid',
         body: [[{ content: dataA.deskripsiDiri || ' ', styles: { minCellHeight: 15 } }]],
@@ -3024,6 +3103,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       const mLampALangkah = buildPdfTableMetrics(ctx.config, 'lampiran_a_langkah', pageW - 30, 1);
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: {
           left: 15 + mLampALangkah.sideExtraMargin,
           right: 15 + mLampALangkah.sideExtraMargin,
@@ -3193,6 +3273,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
         });
         autoTable(doc, {
           startY: y,
+          rowPageBreak: 'avoid',
           margin: {
             left: 15 + mLampBRekap.sideExtraMargin,
             right: 15 + mLampBRekap.sideExtraMargin,
@@ -3220,6 +3301,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
         const mLampBSingle = buildPdfTableMetrics(ctx.config, 'lampiran_b_single', pageW - 30, 3);
         autoTable(doc, {
           startY: y,
+          rowPageBreak: 'avoid',
           margin: {
             left: 15 + mLampBSingle.sideExtraMargin,
             right: 15 + mLampBSingle.sideExtraMargin,
@@ -3274,8 +3356,41 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       y += 6;
 
       const mLampC = buildPdfTableMetrics(ctx.config, 'lampiran_c_rekap', pageW - 30, 6);
+      const lampCPad = mLampC.cellPaddingMm;
+      const lampCFontSize = mLampC.fontSize;
+      const lampCLineH = Math.max(3.0, lampCFontSize * 0.42);
+      const lampCBaseMinH = Math.max(14, mLampC.minCellHeightMm ?? 0);
+      const lampCInnerW = Math.max(15, mLampC.colWidthsMm[3] - lampCPad * 2 - 0.3);
+      const lampCTopicGap = 0.6;
+      const lampCCol3Layouts = sheetLogs.map((l) => {
+        const topikText = (l.topik || '').trim();
+        const uraianText = (l.uraian || '').trim();
+        doc.setFontSize(lampCFontSize);
+        doc.setFont(pdfFont, 'bold');
+        const topicLines = topikText
+          ? (doc.splitTextToSize(topikText, lampCInnerW) as string[])
+          : [];
+        doc.setFont(pdfFont, 'normal');
+        const bodyLines = uraianText
+          ? (doc.splitTextToSize(uraianText, lampCInnerW) as string[])
+          : [];
+        const totalLines = topicLines.length + bodyLines.length;
+        const gapMm = topicLines.length > 0 && bodyLines.length > 0 ? lampCTopicGap : 0;
+        const requiredH =
+          totalLines > 0
+            ? lampCPad * 2 + totalLines * lampCLineH + gapMm + 0.8
+            : lampCBaseMinH;
+        return {
+          topicLines,
+          bodyLines,
+          gapMm,
+          minCellHeight: Math.max(lampCBaseMinH, Number(requiredH.toFixed(2))),
+        };
+      });
+
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: {
           left: 15 + mLampC.sideExtraMargin,
           right: 15 + mLampC.sideExtraMargin,
@@ -3292,7 +3407,12 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
                   idx + 1,
                   `${l.tanggal}\nSesi ${l.sesi_ke}`,
                   `${l.student_name}\n${l.kategori}`,
-                  `${l.topik}\n${l.uraian}`,
+                  {
+                    content: '',
+                    styles: {
+                      minCellHeight: lampCCol3Layouts[idx]?.minCellHeight ?? lampCBaseMinH,
+                    },
+                  },
                   l.tindak_lanjut || '-',
                   validDocPhoto ? '' : '-',
                 ];
@@ -3300,9 +3420,9 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
             : [['-', '-', '-', 'Belum ada catatan pertemuan perwalian.', '-', '-']],
         styles: {
           ...gridBaseStyles,
-          fontSize: mLampC.fontSize,
-          cellPadding: mLampC.cellPaddingMm,
-          minCellHeight: Math.max(14, mLampC.minCellHeightMm ?? 0),
+          fontSize: lampCFontSize,
+          cellPadding: lampCPad,
+          minCellHeight: lampCBaseMinH,
         },
         headStyles: gridHeadStyles,
         columnStyles: {
@@ -3313,33 +3433,33 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
           4: { cellWidth: mLampC.colWidthsMm[4] },
           5: { cellWidth: mLampC.colWidthsMm[5], halign: 'center' },
         },
-        didParseCell: (data) => {
-          if (data.section === 'body' && data.column.index === 3 && sheetLogs[data.row.index]) {
-            data.cell.styles.textColor = [255, 255, 255];
-          }
-        },
         didDrawCell: (data) => {
-          if (data.section === 'body' && data.column.index === 3) {
-            const rowLog = sheetLogs[data.row.index];
-            if (rowLog) {
-              const pad = mLampC.cellPaddingMm;
-              const innerW = Math.max(20, data.cell.width - pad * 2);
-              const lineH = Math.max(3.0, mLampC.fontSize * 0.43);
-              let ty = data.cell.y + pad + mLampC.fontSize * 0.31;
+          if (data.section === 'body' && data.column.index === 3 && sheetLogs.length > 0) {
+            const layout = lampCCol3Layouts[data.row.index];
+            if (layout) {
+              let ty = data.cell.y + lampCPad + lampCFontSize * 0.31;
+              const maxBaselineY = data.cell.y + data.cell.height - lampCPad * 0.4;
               doc.setTextColor(15, 23, 42);
-              doc.setFont(pdfFont, 'bold');
-              doc.setFontSize(mLampC.fontSize);
-              const topicLines = doc.splitTextToSize(rowLog.topik || '', innerW) as string[];
-              topicLines.forEach((tl) => {
-                doc.text(tl, data.cell.x + pad, ty);
-                ty += lineH;
-              });
-              doc.setFont(pdfFont, 'normal');
-              const bodyLines = doc.splitTextToSize(rowLog.uraian || '', innerW) as string[];
-              bodyLines.forEach((bl) => {
-                doc.text(bl, data.cell.x + pad, ty);
-                ty += lineH;
-              });
+              doc.setFontSize(lampCFontSize);
+              if (layout.topicLines.length > 0) {
+                doc.setFont(pdfFont, 'bold');
+                layout.topicLines.forEach((tl) => {
+                  if (ty <= maxBaselineY) {
+                    doc.text(tl, data.cell.x + lampCPad, ty);
+                  }
+                  ty += lampCLineH;
+                });
+              }
+              if (layout.bodyLines.length > 0) {
+                ty += layout.gapMm;
+                doc.setFont(pdfFont, 'normal');
+                layout.bodyLines.forEach((bl) => {
+                  if (ty <= maxBaselineY) {
+                    doc.text(bl, data.cell.x + lampCPad, ty);
+                  }
+                  ty += lampCLineH;
+                });
+              }
             }
           }
           if (data.section === 'body' && data.column.index === 5) {
@@ -3412,6 +3532,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
 
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: {
           left: 15 + mLampD.sideExtraMargin,
           right: 15 + mLampD.sideExtraMargin,
@@ -3481,6 +3602,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
           .join(' · ')}`;
         autoTable(doc, {
           startY: y,
+          rowPageBreak: 'avoid',
           margin: { left: 15, right: 15 },
           theme: 'grid',
           body: [[schedText]],
@@ -3588,6 +3710,7 @@ export async function exportPrintDocToPdf(rootCtx: PrintExportContext) {
       const mLampE = buildPdfTableMetrics(ctx.config, 'lampiran_e_bk', pageW - 30, 2);
       autoTable(doc, {
         startY: y,
+        rowPageBreak: 'avoid',
         margin: {
           left: 15 + mLampE.sideExtraMargin,
           right: 15 + mLampE.sideExtraMargin,
@@ -6386,6 +6509,7 @@ export function exportRecordsToPdf(
 
   autoTable(doc, {
     startY: 27,
+    rowPageBreak: 'avoid',
     head: [headers],
     body: rows,
     styles: { font: 'times', fontSize: 8.2, cellPadding: 2 },

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Plus,
   Sparkles,
@@ -10,6 +10,7 @@ import {
   Image as ImageIcon,
   CheckSquare,
   Square,
+  Search,
 } from 'lucide-react';
 import { deleteDoc, doc, setDoc, writeBatch } from 'firebase/firestore';
 import {
@@ -152,9 +153,28 @@ export const JournalView: React.FC<JournalViewProps> = ({
 
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<WcLog | null>(null);
+  const [studentPickerQuery, setStudentPickerQuery] = useState('');
   const [saving, setSaving] = useState(false);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiErr, setAiErr] = useState('');
+
+  const filteredModalStudents = useMemo(() => {
+    const q = studentPickerQuery.trim().toLowerCase();
+    const list = q
+      ? students.filter(
+          (s) =>
+            s.nama_lengkap.toLowerCase().includes(q) ||
+            s.kelas.toLowerCase().includes(q) ||
+            s.nis.toLowerCase().includes(q)
+        )
+      : students;
+    const sliced = list.slice(0, 60);
+    if (editing?.student_id && !sliced.some((s) => s.id === editing.student_id)) {
+      const sel = students.find((s) => s.id === editing.student_id);
+      if (sel) return [sel, ...sliced];
+    }
+    return sliced;
+  }, [students, studentPickerQuery, editing?.student_id]);
 
   const openNew = () => {
     if (!isStaff) return;
@@ -176,6 +196,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
       foto_url: '',
       created_at: new Date().toISOString(),
     });
+    setStudentPickerQuery('');
     setAiErr('');
     setModalOpen(true);
   };
@@ -183,6 +204,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
   const openEdit = (item: WcLog) => {
     if (!isStaff) return;
     setEditing({ ...item });
+    setStudentPickerQuery('');
     setAiErr('');
     setModalOpen(true);
   };
@@ -365,9 +387,11 @@ export const JournalView: React.FC<JournalViewProps> = ({
         );
       }
 
-      const batch = writeBatch(db);
-      imported.forEach((item) => batch.set(doc(db, COLLECTIONS.logs, item.id), item));
-      await batch.commit();
+      for (let i = 0; i < imported.length; i += 350) {
+        const batch = writeBatch(db);
+        imported.slice(i, i + 350).forEach((item) => batch.set(doc(db, COLLECTIONS.logs, item.id), item));
+        await batch.commit();
+      }
       setNotice(`Berhasil mengimpor ${imported.length} catatan jurnal ke database.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Gagal mengimpor file jurnal.');
@@ -640,6 +664,18 @@ export const JournalView: React.FC<JournalViewProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                 <div>
                   <label className="block text-xs font-semibold mb-1">Murid Dampingan *</label>
+                  {students.length > 60 && (
+                    <div className="relative mb-1.5">
+                      <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                      <input
+                        type="text"
+                        value={studentPickerQuery}
+                        onChange={(e) => setStudentPickerQuery(e.target.value)}
+                        placeholder="Filter nama / kelas / NIS murid..."
+                        className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+                      />
+                    </div>
+                  )}
                   <select
                     value={editing.student_id}
                     onChange={(e) => {
@@ -653,7 +689,7 @@ export const JournalView: React.FC<JournalViewProps> = ({
                     className="w-full px-3 py-2 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
                   >
                     <option value="">-- Pilih Murid --</option>
-                    {students.map((s) => (
+                    {filteredModalStudents.map((s) => (
                       <option key={s.id} value={s.id}>
                         {s.nama_lengkap} ({s.kelas})
                       </option>

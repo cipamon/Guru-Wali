@@ -10,6 +10,8 @@ import {
   Check,
   Sparkles,
   AlertCircle,
+  ChevronLeft,
+  ChevronRight,
 } from 'lucide-react';
 import { doc, updateDoc, writeBatch } from 'firebase/firestore';
 import {
@@ -84,6 +86,8 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
   const [notice, setNotice] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [infoStudent, setInfoStudent] = useState<WcStudent | null>(null);
+  const [checklistPage, setChecklistPage] = useState(1);
+  const CHECKLIST_PAGE_SIZE = 30;
 
   useEffect(() => {
     if (!selectedGuruId) {
@@ -492,9 +496,21 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
               </button>
             </div>
 
-            {/* Checklist Items */}
+            {/* Checklist Items (Paginated) */}
+            {(() => {
+              const totalChecklistPages = Math.max(
+                1,
+                Math.ceil(filteredStudents.length / CHECKLIST_PAGE_SIZE)
+              );
+              const safeChecklistPage = Math.min(checklistPage, totalChecklistPages);
+              const paginatedChecklist = filteredStudents.slice(
+                (safeChecklistPage - 1) * CHECKLIST_PAGE_SIZE,
+                safeChecklistPage * CHECKLIST_PAGE_SIZE
+              );
+              return (
+                <>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-[340px] overflow-y-auto pr-1">
-              {filteredStudents.map((st) => {
+              {paginatedChecklist.map((st) => {
                 const checked = checkedStudentIds.includes(st.id);
                 const otherGuru =
                   st.guru_wali_id &&
@@ -579,6 +595,39 @@ export const PerwalianAssignmentPanel: React.FC<PerwalianAssignmentPanelProps> =
                 </div>
               )}
             </div>
+            {totalChecklistPages > 1 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                <span>
+                  Menampilkan {(safeChecklistPage - 1) * CHECKLIST_PAGE_SIZE + 1}–
+                  {Math.min(safeChecklistPage * CHECKLIST_PAGE_SIZE, filteredStudents.length)} dari{' '}
+                  <strong>{filteredStudents.length}</strong> siswa
+                </span>
+                <div className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={safeChecklistPage <= 1}
+                    onClick={() => setChecklistPage((p) => Math.max(1, p - 1))}
+                    className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" />
+                  </button>
+                  <span className="px-1.5 font-mono-tabular font-semibold">
+                    {safeChecklistPage}/{totalChecklistPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={safeChecklistPage >= totalChecklistPages}
+                    onClick={() => setChecklistPage((p) => Math.min(totalChecklistPages, p + 1))}
+                    className="px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+                  >
+                    <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+                </>
+              );
+            })()}
           </div>
         </div>
       </div>
@@ -632,12 +681,55 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [matrixSearch, setMatrixSearch] = useState('');
+  const [matrixClassFilter, setMatrixClassFilter] = useState('Semua');
+  const [matrixPage, setMatrixPage] = useState(1);
+  const MATRIX_PAGE_SIZE = 25;
 
-  const allIds = students.map((s) => s.id);
-  const activeChecked = checkedIds.filter((id) => allIds.includes(id));
+  const matrixClassOptions = useMemo(() => {
+    const set = new Set<string>();
+    students.forEach((s) => {
+      if (s.kelas) set.add(s.kelas);
+    });
+    return ['Semua', ...Array.from(set).sort()];
+  }, [students]);
+
+  const filteredMatrixStudents = useMemo(() => {
+    const q = matrixSearch.trim().toLowerCase();
+    return students.filter((s) => {
+      if (matrixClassFilter !== 'Semua' && s.kelas !== matrixClassFilter) return false;
+      if (!q) return true;
+      return (
+        s.nama_lengkap.toLowerCase().includes(q) ||
+        s.nis.toLowerCase().includes(q) ||
+        s.kelas.toLowerCase().includes(q) ||
+        (s.guru_wali_nama || '').toLowerCase().includes(q)
+      );
+    });
+  }, [students, matrixSearch, matrixClassFilter]);
+
+  const totalMatrixPages = Math.max(
+    1,
+    Math.ceil(filteredMatrixStudents.length / MATRIX_PAGE_SIZE)
+  );
+  const safeMatrixPage = Math.min(matrixPage, totalMatrixPages);
+  const paginatedMatrixStudents = useMemo(
+    () =>
+      filteredMatrixStudents.slice(
+        (safeMatrixPage - 1) * MATRIX_PAGE_SIZE,
+        safeMatrixPage * MATRIX_PAGE_SIZE
+      ),
+    [filteredMatrixStudents, safeMatrixPage]
+  );
+
+  const allIds = filteredMatrixStudents.map((s) => s.id);
+  const activeCheckedSet = new Set(checkedIds);
+  const activeChecked = allIds.filter((id) => activeCheckedSet.has(id));
   const allSelected = allIds.length > 0 && activeChecked.length === allIds.length;
   const targetStudents =
-    activeChecked.length > 0 ? students.filter((s) => activeChecked.includes(s.id)) : students;
+    activeChecked.length > 0
+      ? filteredMatrixStudents.filter((s) => activeCheckedSet.has(s.id))
+      : filteredMatrixStudents;
 
   const toggleSelect = (id: string) => {
     setCheckedIds((prev) =>
@@ -790,8 +882,38 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
           </span>
         </div>
 
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+          <div className="relative sm:col-span-2">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <input
+              type="text"
+              value={matrixSearch}
+              onChange={(e) => {
+                setMatrixSearch(e.target.value);
+                setMatrixPage(1);
+              }}
+              placeholder="Cari murid, NIS, atau guru wali di matriks..."
+              className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+            />
+          </div>
+          <select
+            value={matrixClassFilter}
+            onChange={(e) => {
+              setMatrixClassFilter(e.target.value);
+              setMatrixPage(1);
+            }}
+            className="px-3 py-1.5 rounded-xl text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700"
+          >
+            {matrixClassOptions.map((c) => (
+              <option key={c} value={c}>
+                {c === 'Semua' ? 'Semua Kelas' : `Kelas ${c}`}
+              </option>
+            ))}
+          </select>
+        </div>
+
         <DataActionsBar
-          totalCount={students.length}
+          totalCount={filteredMatrixStudents.length}
           selectedCount={activeChecked.length}
           allSelected={allSelected}
           onToggleSelectAll={toggleSelectAll}
@@ -873,8 +995,8 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-            {students.map((st) => {
-              const isChecked = activeChecked.includes(st.id);
+            {paginatedMatrixStudents.map((st) => {
+              const isChecked = activeCheckedSet.has(st.id);
               return (
                 <tr
                   key={st.id}
@@ -933,16 +1055,48 @@ const QuickPerwalianMatrix: React.FC<QuickPerwalianMatrixProps> = ({
                 </tr>
               );
             })}
-            {students.length === 0 && (
+            {paginatedMatrixStudents.length === 0 && (
               <tr>
                 <td colSpan={5} className="py-8 text-center text-slate-500">
-                  Belum ada data murid di database.
+                  Tidak ada data murid sesuai filter matriks.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
       </div>
+      {totalMatrixPages > 1 && (
+        <div className="px-6 py-3 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600 dark:text-slate-300">
+          <span>
+            Menampilkan {(safeMatrixPage - 1) * MATRIX_PAGE_SIZE + 1}–
+            {Math.min(safeMatrixPage * MATRIX_PAGE_SIZE, filteredMatrixStudents.length)} dari{' '}
+            <strong>{filteredMatrixStudents.length}</strong> murid
+          </span>
+          <div className="inline-flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={safeMatrixPage <= 1}
+              onClick={() => setMatrixPage((p) => Math.max(1, p - 1))}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+            >
+              <ChevronLeft className="w-3.5 h-3.5" />
+              <span>Sebelumnya</span>
+            </button>
+            <span className="px-2 font-mono-tabular font-semibold">
+              Hal {safeMatrixPage} / {totalMatrixPages}
+            </span>
+            <button
+              type="button"
+              disabled={safeMatrixPage >= totalMatrixPages}
+              onClick={() => setMatrixPage((p) => Math.min(totalMatrixPages, p + 1))}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-200 dark:border-slate-700 disabled:opacity-40 cursor-pointer"
+            >
+              <span>Berikutnya</span>
+              <ChevronRight className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

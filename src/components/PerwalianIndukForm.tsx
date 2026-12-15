@@ -449,6 +449,83 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
               className={inputCls}
             />
           </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">
+              13. Nomor Kartu Keluarga (No. KK)
+            </label>
+            <input
+              type="text"
+              value={induk.no_kk}
+              onChange={(e) => updateInduk({ no_kk: e.target.value })}
+              placeholder="16 digit Nomor KK"
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">
+              14. No. Registrasi Akta Lahir
+            </label>
+            <input
+              type="text"
+              value={induk.no_reg_akta}
+              onChange={(e) => updateInduk({ no_reg_akta: e.target.value })}
+              placeholder="Nomor registrasi akta kelahiran"
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">
+              15. Telepon Rumah / Orang Tua
+            </label>
+            <input
+              type="text"
+              value={induk.telepon_rumah}
+              onChange={(e) => updateInduk({ telepon_rumah: e.target.value })}
+              placeholder="0291xxxxxx / 08xxxxxxxxxx"
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">
+              16. Email Pribadi (Dapodik)
+            </label>
+            <input
+              type="email"
+              value={induk.email_pribadi}
+              onChange={(e) => updateInduk({ email_pribadi: e.target.value })}
+              placeholder="email.pribadi@gmail.com"
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">17. Nomor SKHUN SMP/MTs</label>
+            <input
+              type="text"
+              value={induk.skhun}
+              onChange={(e) => updateInduk({ skhun: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">
+              18. No. Peserta Ujian Nasional (UN)
+            </label>
+            <input
+              type="text"
+              value={induk.no_peserta_un}
+              onChange={(e) => updateInduk({ no_peserta_un: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">19. No. Seri Ijazah</label>
+            <input
+              type="text"
+              value={induk.no_seri_ijazah}
+              onChange={(e) => updateInduk({ no_seri_ijazah: e.target.value })}
+              className={inputCls}
+            />
+          </div>
 
           {/* Informasi Kelas & Pendamping Sekolah */}
           <div className="sm:col-span-2 lg:col-span-3 pt-3 mt-1 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
@@ -568,6 +645,16 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                 value={induk.rt_rw}
                 onChange={(e) => updateInduk({ rt_rw: e.target.value })}
                 placeholder="004 / 007"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Dusun / Dukuh</label>
+              <input
+                type="text"
+                value={induk.dusun}
+                onChange={(e) => updateInduk({ dusun: e.target.value })}
+                placeholder="Nama dusun/dukuh"
                 className={inputCls}
               />
             </div>
@@ -865,6 +952,26 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                 className={inputCls}
               />
             </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Tahun Lahir Ayah</label>
+              <input
+                type="text"
+                value={induk.tahun_lahir_ayah}
+                onChange={(e) => updateInduk({ tahun_lahir_ayah: e.target.value })}
+                placeholder="Contoh: 1978"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">NIK Ayah</label>
+              <input
+                type="text"
+                value={induk.nik_ayah}
+                onChange={(e) => updateInduk({ nik_ayah: e.target.value })}
+                placeholder="16 digit NIK Ayah"
+                className={inputCls}
+              />
+            </div>
           </div>
 
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -937,6 +1044,26 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                 className={inputCls}
               />
             </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Tahun Lahir Ibu</label>
+              <input
+                type="text"
+                value={induk.tahun_lahir_ibu}
+                onChange={(e) => updateInduk({ tahun_lahir_ibu: e.target.value })}
+                placeholder="Contoh: 1982"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">NIK Ibu</label>
+              <input
+                type="text"
+                value={induk.nik_ibu}
+                onChange={(e) => updateInduk({ nik_ibu: e.target.value })}
+                placeholder="16 digit NIK Ibu"
+                className={inputCls}
+              />
+            </div>
           </div>
 
           <div className="pt-3 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
@@ -971,6 +1098,51 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
                 type="text"
                 value={induk.hp_wali}
                 onChange={(e) => updateInduk({ hp_wali: e.target.value })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Tahun Lahir Wali</label>
+              <input
+                type="text"
+                value={induk.tahun_lahir_wali}
+                onChange={(e) => updateInduk({ tahun_lahir_wali: e.target.value })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">NIK Wali</label>
+              <input
+                type="text"
+                value={induk.nik_wali}
+                onChange={(e) => updateInduk({ nik_wali: e.target.value })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Pendidikan Terakhir Wali</label>
+              <input
+                type="text"
+                value={induk.pendidikan_wali}
+                onChange={(e) => updateInduk({ pendidikan_wali: e.target.value })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Pekerjaan Wali</label>
+              <input
+                type="text"
+                value={induk.pekerjaan_wali}
+                onChange={(e) => updateInduk({ pekerjaan_wali: e.target.value })}
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold mb-1">Penghasilan Wali</label>
+              <input
+                type="text"
+                value={induk.penghasilan_wali}
+                onChange={(e) => updateInduk({ penghasilan_wali: e.target.value })}
                 className={inputCls}
               />
             </div>
@@ -1087,7 +1259,7 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
           </div>
           <div>
             <label className="block text-xs font-semibold mb-1">
-              5. Nomor Kartu Bantuan (Nomor KIP / KKS)
+              5. Nomor Kartu Bantuan Ringkas (KIP / KPS / KKS)
             </label>
             <input
               type="text"
@@ -1097,9 +1269,85 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
               className={inputCls}
             />
           </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Nomor KPS</label>
+            <input
+              type="text"
+              value={induk.no_kps}
+              onChange={(e) => updateInduk({ no_kps: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Nomor KIP</label>
+            <input
+              type="text"
+              value={induk.no_kip}
+              onChange={(e) => updateInduk({ no_kip: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Nama di KIP</label>
+            <input
+              type="text"
+              value={induk.nama_di_kip}
+              onChange={(e) => updateInduk({ nama_di_kip: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Nomor KKS</label>
+            <input
+              type="text"
+              value={induk.no_kks}
+              onChange={(e) => updateInduk({ no_kks: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">
+              Layak PIP (Usulan Sekolah)
+            </label>
+            <input
+              type="text"
+              value={induk.layak_pip}
+              onChange={(e) => updateInduk({ layak_pip: e.target.value })}
+              placeholder="Ya / Tidak"
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Nama Bank (PIP/Beasiswa)</label>
+            <input
+              type="text"
+              value={induk.bank}
+              onChange={(e) => updateInduk({ bank: e.target.value })}
+              placeholder="Contoh: BANK BRI / BNI"
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Nomor Rekening Bank</label>
+            <input
+              type="text"
+              value={induk.no_rekening}
+              onChange={(e) => updateInduk({ no_rekening: e.target.value })}
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">Rekening Atas Nama</label>
+            <input
+              type="text"
+              value={induk.rekening_atas_nama}
+              onChange={(e) => updateInduk({ rekening_atas_nama: e.target.value })}
+              className={inputCls}
+            />
+          </div>
           <div className="sm:col-span-2 lg:col-span-3">
             <label className="block text-xs font-semibold mb-1">
-              6. Kendala Ekonomi Keluarga Saat Ini (uraian singkat jika orang tua mengalami PHK, sakit menahun, atau kesulitan biaya)
+              6. Kendala Ekonomi / Alasan Layak PIP (uraian singkat jika orang tua mengalami PHK, sakit menahun, atau kesulitan biaya)
             </label>
             <textarea
               rows={2}
@@ -1144,6 +1392,16 @@ export const PerwalianIndukForm: React.FC<PerwalianIndukFormProps> = ({
               type="text"
               value={induk.berat_badan_kg}
               onChange={(e) => updateInduk({ berat_badan_kg: e.target.value })}
+              placeholder="Contoh: 54"
+              className={inputCls}
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-semibold mb-1">2c. Lingkar Kepala (cm)</label>
+            <input
+              type="text"
+              value={induk.lingkar_kepala_cm}
+              onChange={(e) => updateInduk({ lingkar_kepala_cm: e.target.value })}
               placeholder="Contoh: 54"
               className={inputCls}
             />

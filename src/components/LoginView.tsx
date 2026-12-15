@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Eye,
   EyeOff,
@@ -15,6 +15,7 @@ import {
   Database,
   Loader2,
   ChevronRight,
+  Search,
 } from 'lucide-react';
 import { doc, setDoc } from 'firebase/firestore';
 import {
@@ -86,11 +87,48 @@ export const LoginView: React.FC<LoginViewProps> = ({
   const [regPass, setRegPass] = useState('');
   const [showRegPass, setShowRegPass] = useState(false);
   const [regStudentId, setRegStudentId] = useState('');
+  const [regStudentQuery, setRegStudentQuery] = useState('');
+  const [quickQuery, setQuickQuery] = useState('');
   const [regBusy, setRegBusy] = useState(false);
   const [loginBusy, setLoginBusy] = useState(false);
 
   const [errorMsg, setErrorMsg] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
+
+  const filteredRegStudents = useMemo(() => {
+    const q = regStudentQuery.trim().toLowerCase();
+    const list = q
+      ? students.filter(
+          (s) =>
+            s.nama_lengkap.toLowerCase().includes(q) ||
+            s.kelas.toLowerCase().includes(q) ||
+            s.nis.toLowerCase().includes(q)
+        )
+      : students;
+    const sliced = list.slice(0, 60);
+    if (regStudentId && !sliced.some((s) => s.id === regStudentId)) {
+      const sel = students.find((s) => s.id === regStudentId);
+      if (sel) return [sel, ...sliced];
+    }
+    return sliced;
+  }, [students, regStudentQuery, regStudentId]);
+
+  const filteredQuickUsers = useMemo(() => {
+    const q = quickQuery.trim().toLowerCase();
+    const roleRank = (r: UserRole) =>
+      r === 'Admin' ? 0 : r === 'Guru Wali' ? 1 : r === 'Siswa' ? 2 : 3;
+    return users
+      .filter((u) => {
+        if (!q) return true;
+        return (
+          u.nama.toLowerCase().includes(q) ||
+          u.nip.toLowerCase().includes(q) ||
+          u.role.toLowerCase().includes(q)
+        );
+      })
+      .sort((a, b) => roleRank(a.role) - roleRank(b.role) || a.nama.localeCompare(b.nama, 'id'))
+      .slice(0, 40);
+  }, [users, quickQuery]);
 
   useEffect(() => {
     if (!appConfig.allow_registration && authTab === 'register') {
@@ -389,7 +427,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
                   onClick={() => {
                     setErrorMsg('');
                     setInfoMsg(
-                      'Untuk akun Siswa, gunakan NIS sebagai Username dan NISN sebagai Kata Sandi. Jika lupa sandi khusus, hubungi Admin atau Guru Wali.'
+                      'Untuk akun Siswa, gunakan NIS sebagai Username dan NISN sebagai Kata Sandi. Untuk akun Orang Tua/Wali, gunakan ortu-<NIS> dan PIN awal 123. Jika lupa sandi khusus, hubungi Admin atau Guru Wali.'
                     );
                   }}
                   className="text-[11px] font-medium text-[#4f67eb] dark:text-[#9cb0ff] hover:underline cursor-pointer"
@@ -487,13 +525,25 @@ export const LoginView: React.FC<LoginViewProps> = ({
                 <label className="block text-xs font-semibold text-slate-700 dark:text-slate-300 mb-1">
                   Tautkan ke Profil Murid
                 </label>
+                {students.length > 50 && (
+                  <div className="relative mb-1.5">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={regStudentQuery}
+                      onChange={(e) => setRegStudentQuery(e.target.value)}
+                      placeholder="Cari nama, kelas, atau NIS murid..."
+                      className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 text-slate-900 dark:text-white"
+                    />
+                  </div>
+                )}
                 <select
                   value={regStudentId}
                   onChange={(e) => setRegStudentId(e.target.value)}
                   className="w-full px-3.5 py-2.5 rounded-xl text-sm bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700/80 shadow-[0_3px_12px_rgba(30,41,59,0.05)] text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-[#6b4ce6]"
                 >
                   <option value="">-- Pilih Murid (Opsional) --</option>
-                  {students.map((s) => (
+                  {filteredRegStudents.map((s) => (
                     <option key={s.id} value={s.id}>
                       {s.nama_lengkap} ({s.kelas} · NIS {s.nis})
                     </option>
@@ -633,36 +683,55 @@ export const LoginView: React.FC<LoginViewProps> = ({
                     </p>
                   </div>
                 ) : (
-                  <div className="grid grid-cols-1 gap-2 max-h-44 overflow-y-auto pr-0.5">
-                    {users.map((u) => (
-                      <button
-                        key={u.id}
-                        type="button"
-                        onClick={() => onLoginSuccess(u)}
-                        className="text-left p-2.5 rounded-xl bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700 hover:border-[#6b4ce6] transition-all cursor-pointer flex items-center gap-2.5"
-                      >
-                        {isTeacherRole(u.role) || u.foto_url ? (
-                          <UserAvatar
-                            user={u}
-                            students={students}
-                            sizeClass="w-8 h-8"
-                            textClass="text-[10px]"
-                          />
-                        ) : (
-                          <div className="w-8 h-8 rounded-full bg-slate-100 dark:bg-[#221e3f] flex items-center justify-center shrink-0">
-                            {ROLE_ICON[u.role]}
+                  <div className="space-y-2">
+                    {users.length > 20 && (
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={quickQuery}
+                          onChange={(e) => setQuickQuery(e.target.value)}
+                          placeholder={`Cari dari ${users.length} akun (nama / NIP / NIS)...`}
+                          className="w-full pl-8 pr-3 py-1.5 rounded-xl text-xs bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700 text-slate-900 dark:text-white"
+                        />
+                      </div>
+                    )}
+                    <div className="grid grid-cols-1 gap-2 max-h-44 overflow-y-auto pr-0.5">
+                      {filteredQuickUsers.map((u) => (
+                        <button
+                          key={u.id}
+                          type="button"
+                          onClick={() => onLoginSuccess(u)}
+                          className="text-left p-2.5 rounded-xl bg-white dark:bg-[#110f21] border border-slate-200/80 dark:border-slate-700 hover:border-[#6b4ce6] transition-all cursor-pointer flex items-center gap-2.5"
+                        >
+                          {isTeacherRole(u.role) || u.foto_url ? (
+                            <UserAvatar
+                              user={u}
+                              students={students}
+                              sizeClass="w-8 h-8"
+                              textClass="text-[10px]"
+                            />
+                          ) : (
+                            <div className="w-8 h-8 rounded-full bg-slate-100 dark:bg-[#221e3f] flex items-center justify-center shrink-0">
+                              {ROLE_ICON[u.role]}
+                            </div>
+                          )}
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                              {u.nama}
+                            </p>
+                            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                              {u.role} · <span className="font-mono-tabular">{u.nip}</span>
+                            </p>
                           </div>
-                        )}
-                        <div className="min-w-0 flex-1">
-                          <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-                            {u.nama}
-                          </p>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                            {u.role} · <span className="font-mono-tabular">{u.nip}</span>
-                          </p>
-                        </div>
-                      </button>
-                    ))}
+                        </button>
+                      ))}
+                      {users.length > 40 && filteredQuickUsers.length === 40 && (
+                        <p className="text-[10px] text-center text-slate-500 py-1">
+                          Menampilkan 40 akun teratas. Ketik di kolom pencarian untuk mencari akun lainnya.
+                        </p>
+                      )}
+                    </div>
                   </div>
                 )}
               </>

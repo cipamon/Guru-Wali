@@ -309,7 +309,7 @@ function enrichBaseStudentProfile(st: WcStudent, idx: number): WcStudent {
     .replace(/[^a-z0-9]+/g, '.')
     .replace(/^\.+|\.+$/g, '');
 
-  const prevInd = st.perwalian_induk || createEmptyPerwalianInduk();
+  const prevInd = { ...createEmptyPerwalianInduk(), ...(st.perwalian_induk || {}) };
   const hobi = !isBlankOrStub(st.hobi, 4) ? st.hobi.trim() : prevInd.hobi_bakat?.trim() || preset.hobi;
   const alamat =
     !isBlankOrStub(st.alamat, 6)

@@ -151,21 +151,66 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
   const [fotoUrl, setFotoUrl] = useState('');
   const [sending, setSending] = useState(false);
 
+  const [visibleLimit, setVisibleLimit] = useState(50);
+
+  useEffect(() => {
+    setVisibleLimit(50);
+  }, [channelType, contactSearch, classFilter, roleFilter]);
+
+  const threadStatsMaps = useMemo(() => {
+    const studentMap = new Map<string, { count: number; lastCreated: string; lastText: string }>();
+    const accountMap = new Map<string, { count: number; lastCreated: string; lastText: string }>();
+
+    for (const m of messages) {
+      const preview = m.text || (m.foto_url ? '[Lampiran foto]' : '');
+      if (m.channel_type === 'student') {
+        const prev = studentMap.get(m.target_id);
+        if (!prev) {
+          studentMap.set(m.target_id, {
+            count: 1,
+            lastCreated: m.created_at,
+            lastText: preview,
+          });
+        } else {
+          prev.count += 1;
+          if (m.created_at > prev.lastCreated) {
+            prev.lastCreated = m.created_at;
+            prev.lastText = preview;
+          }
+        }
+      } else if (m.channel_type === 'account') {
+        const otherId =
+          m.sender_id === currentUser.id
+            ? m.target_id
+            : m.target_id === currentUser.id
+              ? m.sender_id
+              : '';
+        if (!otherId) continue;
+        const prev = accountMap.get(otherId);
+        if (!prev) {
+          accountMap.set(otherId, {
+            count: 1,
+            lastCreated: m.created_at,
+            lastText: preview,
+          });
+        } else {
+          prev.count += 1;
+          if (m.created_at > prev.lastCreated) {
+            prev.lastCreated = m.created_at;
+            prev.lastText = preview;
+          }
+        }
+      }
+    }
+    return { studentMap, accountMap };
+  }, [messages, currentUser.id]);
+
   const getThreadStats = (type: 'student' | 'account', targetId: string) => {
-    const list = messages
-      .filter((m) => {
-        if (m.channel_type !== type) return false;
-        if (type === 'student') return m.target_id === targetId;
-        return (
-          (m.sender_id === currentUser.id && m.target_id === targetId) ||
-          (m.sender_id === targetId && m.target_id === currentUser.id)
-        );
-      })
-      .sort((a, b) => b.created_at.localeCompare(a.created_at));
-    return {
-      count: list.length,
-      lastText: list[0]?.text || (list[0]?.foto_url ? '[Lampiran foto]' : ''),
-    };
+    const hit =
+      type === 'student'
+        ? threadStatsMaps.studentMap.get(targetId)
+        : threadStatsMaps.accountMap.get(targetId);
+    return hit ? { count: hit.count, lastText: hit.lastText } : { count: 0, lastText: '' };
   };
 
   const rawThreadMessages = useMemo(
@@ -368,33 +413,92 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
                 Tidak ada murid yang cocok dengan pencarian.
               </div>
             ) : (
-              filteredStudents.map((s) => {
-                const stats = getThreadStats('student', s.id);
+              <>
+                {filteredStudents.slice(0, visibleLimit).map((s) => {
+                  const stats = getThreadStats('student', s.id);
+                  return (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => setSelectedStudentId(s.id)}
+                      className={`w-full text-left p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
+                        activeTargetId === s.id
+                          ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700 text-blue-900 dark:text-blue-200'
+                          : 'bg-slate-50 dark:bg-slate-800/40 border-transparent hover:border-slate-200 dark:hover:border-slate-700'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <div className="w-6 h-6 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700 shrink-0 flex items-center justify-center">
+                            <SmartPhoto
+                              src={s.foto_url}
+                              alt={s.nama_lengkap}
+                              fallback={
+                                <span className="text-[9px] font-bold text-slate-500">
+                                  {s.nama_lengkap.slice(0, 2).toUpperCase()}
+                                </span>
+                              }
+                            />
+                          </div>
+                          <p className="font-bold truncate">{s.nama_lengkap}</p>
+                        </div>
+                        {stats.count > 0 && (
+                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 text-[10px] font-semibold shrink-0">
+                            <MessageSquare className="w-2.5 h-2.5" />
+                            {stats.count}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                        {s.kelas} · NIS {s.nis}
+                      </p>
+                      {stats.lastText && (
+                        <p className="text-[10px] text-slate-400 dark:text-slate-500 truncate mt-0.5">
+                          {stats.lastText}
+                        </p>
+                      )}
+                    </button>
+                  );
+                })}
+                {filteredStudents.length > visibleLimit && (
+                  <button
+                    type="button"
+                    onClick={() => setVisibleLimit((n) => n + 50)}
+                    className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-blue-600 dark:text-blue-400 cursor-pointer"
+                  >
+                    Tampilkan lebih banyak ({filteredStudents.length - visibleLimit} tersisa)
+                  </button>
+                )}
+              </>
+            )
+          ) : filteredAccounts.length === 0 ? (
+            <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
+              Tidak ada akun yang cocok dengan pencarian.
+            </div>
+          ) : (
+            <>
+              {filteredAccounts.slice(0, visibleLimit).map((u) => {
+                const stats = getThreadStats('account', u.id);
                 return (
                   <button
-                    key={s.id}
+                    key={u.id}
                     type="button"
-                    onClick={() => setSelectedStudentId(s.id)}
+                    onClick={() => setSelectedAccountId(u.id)}
                     className={`w-full text-left p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
-                      activeTargetId === s.id
+                      activeTargetId === u.id
                         ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700 text-blue-900 dark:text-blue-200'
                         : 'bg-slate-50 dark:bg-slate-800/40 border-transparent hover:border-slate-200 dark:hover:border-slate-700'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-2 min-w-0">
-                        <div className="w-6 h-6 rounded-full overflow-hidden bg-slate-200 dark:bg-slate-700 shrink-0 flex items-center justify-center">
-                          <SmartPhoto
-                            src={s.foto_url}
-                            alt={s.nama_lengkap}
-                            fallback={
-                              <span className="text-[9px] font-bold text-slate-500">
-                                {s.nama_lengkap.slice(0, 2).toUpperCase()}
-                              </span>
-                            }
-                          />
-                        </div>
-                        <p className="font-bold truncate">{s.nama_lengkap}</p>
+                        <UserAvatar
+                          user={u}
+                          students={students}
+                          sizeClass="w-7 h-7"
+                          textClass="text-[9px]"
+                        />
+                        <p className="font-bold truncate">{u.nama}</p>
                       </div>
                       {stats.count > 0 && (
                         <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 text-[10px] font-semibold shrink-0">
@@ -403,8 +507,8 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
                         </span>
                       )}
                     </div>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-                      {s.kelas} · NIS {s.nis}
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                      {u.role} · {u.nip}
                     </p>
                     {stats.lastText && (
                       <p className="text-[10px] text-slate-400 dark:text-slate-500 truncate mt-0.5">
@@ -413,54 +517,17 @@ export const CommunicationView: React.FC<CommunicationViewProps> = ({
                     )}
                   </button>
                 );
-              })
-            )
-          ) : filteredAccounts.length === 0 ? (
-            <div className="py-8 text-center text-xs text-slate-500 dark:text-slate-400">
-              Tidak ada akun yang cocok dengan pencarian.
-            </div>
-          ) : (
-            filteredAccounts.map((u) => {
-              const stats = getThreadStats('account', u.id);
-              return (
+              })}
+              {filteredAccounts.length > visibleLimit && (
                 <button
-                  key={u.id}
                   type="button"
-                  onClick={() => setSelectedAccountId(u.id)}
-                  className={`w-full text-left p-3 rounded-xl border text-xs transition-colors cursor-pointer ${
-                    activeTargetId === u.id
-                      ? 'bg-blue-50 dark:bg-blue-950/40 border-blue-300 dark:border-blue-700 text-blue-900 dark:text-blue-200'
-                      : 'bg-slate-50 dark:bg-slate-800/40 border-transparent hover:border-slate-200 dark:hover:border-slate-700'
-                  }`}
+                  onClick={() => setVisibleLimit((n) => n + 50)}
+                  className="w-full py-2 rounded-xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-[11px] font-semibold text-blue-600 dark:text-blue-400 cursor-pointer"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <UserAvatar
-                        user={u}
-                        students={students}
-                        sizeClass="w-7 h-7"
-                        textClass="text-[9px]"
-                      />
-                      <p className="font-bold truncate">{u.nama}</p>
-                    </div>
-                    {stats.count > 0 && (
-                      <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-md bg-blue-100 dark:bg-blue-900/50 text-blue-700 dark:text-blue-300 text-[10px] font-semibold shrink-0">
-                        <MessageSquare className="w-2.5 h-2.5" />
-                        {stats.count}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
-                    {u.role} · {u.nip}
-                  </p>
-                  {stats.lastText && (
-                    <p className="text-[10px] text-slate-400 dark:text-slate-500 truncate mt-0.5">
-                      {stats.lastText}
-                    </p>
-                  )}
+                  Tampilkan lebih banyak ({filteredAccounts.length - visibleLimit} tersisa)
                 </button>
-              );
-            })
+              )}
+            </>
           )}
         </div>
       </div>
